@@ -19,8 +19,8 @@ def handle_join_request(node_id, joining_node, total_nodes):
     """
     log(node_id, f"Nhan yeu cau JOIN tu Node {joining_node}. Cap nhat vong tron!", "SUCCESS")
 
-    # Node moi se tro den node ke tiep cua node hien tai
-    new_next_for_joiner = (node_id + 1) % total_nodes
+    # Node moi se tro den node ke tiep cua no trong vong tron
+    new_next_for_joiner = (joining_node + 1) % total_nodes
 
     ack_packet = {
         "type": "JOIN_ACK",

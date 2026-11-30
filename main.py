@@ -137,8 +137,8 @@ class Node:
 
         logger.log(self.node_id, f"Node da khoi dong.", "SUCCESS")
 
-        if self.node_id != 0:
-            send_join_request(self.node_id, TOTAL_NODES)
+        # Moi node deu gui yeu cau JOIN toi node phia truoc khi khoi dong/khoi dong lai
+        threading.Thread(target=send_join_request, args=(self.node_id, TOTAL_NODES), daemon=True).start()
 
         if self.node_id == 0:
             threading.Timer(5.0, self.send_token).start()
@@ -198,6 +198,11 @@ class Node:
                 logger.log(self.node_id, "Token cu bi huy, gui Token hop le di tiep.", "WARNING")
                 self.send_token()
                 return
+
+            # Neu next_node dang tro vao chinh minh (do bypass truoc do), tu dong khoi phuc next_node
+            if TOTAL_NODES > 1 and self.next_node == self.node_id:
+                self.next_node = (self.node_id + 1) % TOTAL_NODES
+                logger.log(self.node_id, f"Khoi phuc next_node = {self.next_node} khi nhan Token.", "SUCCESS")
 
             if "lamport_time" in packet:
                 self.lamport.update(packet["lamport_time"])
@@ -293,6 +298,11 @@ class Node:
         if bypass_count >= TOTAL_NODES - 1:
             logger.log(self.node_id, "TAT CA NODE DEU CHET! Dung gui Token.", "ERROR")
             return
+
+        # Khong bao gio gui Token cho chinh minh khi TOTAL_NODES > 1 de tranh vong lap vo tan
+        if TOTAL_NODES > 1 and self.next_node == self.node_id:
+            self.next_node = (self.node_id + 1) % TOTAL_NODES
+            logger.log(self.node_id, f"Tranh loopback: reset next_node = {self.next_node}", "WARNING")
 
         time.sleep(TOKEN_SPEED)
 
