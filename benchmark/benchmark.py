@@ -5,7 +5,8 @@ import matplotlib.pyplot as plt
 
 def run_benchmark():
     """Đọc log thực tế từ Node 0 và vẽ biểu đồ Latency"""
-    log_file = os.path.join("logs", "node_0.log")
+    root_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    log_file = os.path.join(root_dir, "logs", "node_0.log")
     
     if not os.path.exists(log_file):
         print(f"Không tìm thấy file log: {log_file}")

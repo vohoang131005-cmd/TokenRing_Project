@@ -5,6 +5,9 @@ import hashlib
 import time
 from utils.logger import log
 
+ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SHARED_DIR = os.path.join(ROOT_DIR, "shared_data")
+
 def calculate_hash(block_id, data, previous_hash, timestamp):
     """Tính mã Hash SHA-256 cho block"""
     raw_data = f"{block_id}{data}{previous_hash}{timestamp}"
@@ -12,8 +15,8 @@ def calculate_hash(block_id, data, previous_hash, timestamp):
 
 def add_block(node_id, transaction_data):
     """Thêm một block mới vào chuỗi Blockchain"""
-    file_path = os.path.join("shared_data", "blockchain.json")
-    os.makedirs("shared_data", exist_ok=True)
+    file_path = os.path.join(SHARED_DIR, "blockchain.json")
+    os.makedirs(SHARED_DIR, exist_ok=True)
     
     log(node_id, f"ĐANG ĐÀO BLOCK MỚI...", "WARNING")
     time.sleep(2) # Giả lập thời gian xử lý (Proof of Work)

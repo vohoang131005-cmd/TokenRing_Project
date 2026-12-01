@@ -540,20 +540,42 @@ class Node:
     # PHUC HOI TOKEN
     # ==============================================
 
+    @staticmethod
+    def _token_alive(state, peers):
+
+        if not state:
+            return False
+
+        owner = state.get("owner")
+        peer = peers.get(owner)
+
+        if not peer or peer.get("session_id") != state.get("session"):
+            return False
+
+        return (
+            time.time() - state["updated_at"]
+            <= TOKEN_LOST_TIMEOUT
+        )
+
+    def _requeue_front(self, data):
+
+        with self.data_queue.mutex:
+            self.data_queue.queue.appendleft(data)
+
     def recover_token(self):
 
         if not self._online():
             return
 
+        peers = active_nodes()
+        peers[self.node_id] = {
+            "session_id": self._session_id
+        }
+
         old = self.control.read()
 
         # Token van con hoat dong
-        if (
-            old
-            and time.time() - old["updated_at"]
-            <= TOKEN_LOST_TIMEOUT
-        ):
-
+        if self._token_alive(old, peers):
             return
 
         # Khoa SQLite de tranh nhieu Node
@@ -563,16 +585,6 @@ class Node:
         ) as db:
 
             old = self.control.load(db)
-
-            # Kiem tra lai sau khi lay duoc khoa
-            if (
-                old
-                and time.time() - old["updated_at"]
-                <= TOKEN_LOST_TIMEOUT
-            ):
-
-                return
-
             peers = active_nodes()
 
             if not self._online():
@@ -581,6 +593,10 @@ class Node:
             peers[self.node_id] = {
                 "session_id": self._session_id
             }
+
+            # Kiem tra lai sau khi lay duoc khoa
+            if self._token_alive(old, peers):
+                return
 
             # Node ID nho nhat duoc uu tien
             if self.node_id != min(peers):
@@ -775,7 +791,7 @@ class Node:
                         or state["phase"] != "HELD"
                     ):
 
-                        self.data_queue.put(data)
+                        self._requeue_front(data)
 
                         return
 
@@ -820,13 +836,13 @@ class Node:
                         or state["phase"] != "BUSY"
                     ):
 
-                        self.data_queue.put(data)
+                        self._requeue_front(data)
 
                         return
 
                     if not self._online():
 
-                        self.data_queue.put(data)
+                        self._requeue_front(data)
 
                         return
 

@@ -17,6 +17,10 @@ from reportlab.platypus import (
 from xml.sax.saxutils import escape
 from utils.logger import log
 
+ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SHARED_DIR = os.path.join(ROOT_DIR, "shared_data")
+OUTPUT_DIR = os.path.join(ROOT_DIR, "output")
+
 
 def dang_ky_font():
     """Dang ky font ho tro tieng Viet."""
@@ -41,9 +45,9 @@ def dang_ky_font():
 def tao_pdf(node_id, tieu_de, noi_dung, ten_file):
     """Tao file PDF cho Node."""
 
-    os.makedirs("output", exist_ok=True)
+    os.makedirs(OUTPUT_DIR, exist_ok=True)
 
-    duong_dan = os.path.join("output", ten_file)
+    duong_dan = os.path.join(OUTPUT_DIR, ten_file)
 
     font = dang_ky_font()
 
@@ -109,7 +113,7 @@ def print_document(node_id, document_name="DATA"):
 
     document_name = document_name.strip().upper()
 
-    os.makedirs("output", exist_ok=True)
+    os.makedirs(OUTPUT_DIR, exist_ok=True)
 
     log(node_id, "DANG CHUAN BI TAI LIEU PDF...", "WARNING")
 
@@ -119,7 +123,7 @@ def print_document(node_id, document_name="DATA"):
     if document_name == "VOTE":
 
         file_path = os.path.join(
-            "shared_data",
+            SHARED_DIR,
             "vote_history",
             f"node_{node_id}.json"
         )
@@ -152,7 +156,7 @@ def print_document(node_id, document_name="DATA"):
     else:
 
         file_path = os.path.join(
-            "shared_data",
+            SHARED_DIR,
             "node_data",
             f"node_{node_id}.txt"
         )
