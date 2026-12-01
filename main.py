@@ -756,8 +756,8 @@ class Node:
         # Cap nhat dong ho
         self._tick(token)
 
-        # Chi ghi Benchmark sau khi Token hop le
-        if self.node_id == 0:
+        # Chi ghi Benchmark sau khi Token hop le quay ve Node 0 (bo qua luc moi khoi tao seq=0)
+        if self.node_id == 0 and token.get("seq", 0) > 0:
 
             self.log(
                 f"BENCHMARK_END:{time.time()}"
