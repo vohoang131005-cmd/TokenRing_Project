@@ -1,5 +1,6 @@
 
 # utils/ui.py
+
 import threading
 import time
 
@@ -15,6 +16,7 @@ import utils.logger as logger
 
 
 class TerminalUI:
+
     def __init__(self, node_id, on_submit_callback):
 
         self.node_id = node_id
@@ -23,6 +25,7 @@ class TerminalUI:
         self.status_text = "Dang khoi dong..."
         self.is_holding = False
         self.log_lines = []
+
         self._lock = threading.Lock()
 
         # Thong tin ky thuat
@@ -30,6 +33,7 @@ class TerminalUI:
         self.token_uuid = "init"
         self.vector_clock = [0] * 6
 
+        # Khung nhap du lieu
         self.input_field = TextArea(
             height=1,
             prompt=f"Node {self.node_id} > ",
@@ -37,6 +41,7 @@ class TerminalUI:
             multiline=False
         )
 
+        # Khung trang thai
         self.status_window = Window(
             content=FormattedTextControl(
                 self._get_status_text
@@ -115,6 +120,7 @@ class TerminalUI:
         return FormattedText(formatted)
 
     def _get_status_text(self):
+
         with self._lock:
             is_holding = self.is_holding
             status_text = self.status_text
@@ -135,6 +141,7 @@ class TerminalUI:
         ])
 
     def _get_tech_text(self):
+
         with self._lock:
             lamport_time = self.lamport_time
             token_uuid = self.token_uuid
@@ -176,6 +183,7 @@ class TerminalUI:
         return kb
 
     def update_status(self, status, is_holding):
+
         with self._lock:
             self.status_text = status
             self.is_holding = is_holding
@@ -188,6 +196,7 @@ class TerminalUI:
         token_uuid,
         vector_clock
     ):
+
         with self._lock:
             self.lamport_time = lamport_time
             self.token_uuid = token_uuid
@@ -197,9 +206,8 @@ class TerminalUI:
 
     def update_logs(self):
 
-        self.log_lines = logger.LOGS.get(
-            self.node_id,
-            []
+        self.log_lines = logger.get_logs(
+            self.node_id
         )
 
         self.app.invalidate()
@@ -219,18 +227,21 @@ class TerminalUI:
 
         def watch_logs():
 
-            last_len = 0
+            last_logs = None
 
             while True:
 
-                logs = logger.LOGS.get(
-                    self.node_id,
-                    []
+                logs = logger.get_logs(
+                    self.node_id
                 )
 
-                if len(logs) != last_len:
-                    self.update_logs()
-                    last_len = len(logs)
+                # So sanh noi dung thay vi so dong
+                if logs != last_logs:
+
+                    self.log_lines = logs
+                    last_logs = logs
+
+                    self.app.invalidate()
 
                 time.sleep(0.1)
 

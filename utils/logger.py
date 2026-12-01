@@ -1,3 +1,4 @@
+
 # utils/logger.py
 
 from datetime import datetime
@@ -37,14 +38,14 @@ def chuan_hoa_chuoi(text):
 def log(node_id, message, level="INFO"):
     """
     Ghi log vao RAM va file.
-    Khong hien thi thong bao gui Token thanh cong.
+    Benchmark chi ghi vao file.
     """
 
     noi_dung = strip_ansi(message)
 
-    # Loc thong bao gui Token thanh cong
     noi_dung_chuan = chuan_hoa_chuoi(noi_dung)
 
+    # An log chuyen Token thanh cong thong thuong
     if "da gui token toi node" in noi_dung_chuan:
         return
 
@@ -54,16 +55,19 @@ def log(node_id, message, level="INFO"):
 
     with KHOA_LOG:
 
-        # Luu log trong RAM cho giao dien Node
         if node_id not in LOGS:
             LOGS[node_id] = []
 
-        LOGS[node_id].append(dong_log)
+        # Khong hien thi Benchmark tren UI
+        if not noi_dung.startswith(
+            ("BENCHMARK_START:", "BENCHMARK_END:")
+        ):
+            LOGS[node_id].append(dong_log)
 
-        if len(LOGS[node_id]) > 15:
-            LOGS[node_id].pop(0)
+            if len(LOGS[node_id]) > 15:
+                LOGS[node_id].pop(0)
 
-        # Ghi log vao file cho Dashboard
+        # Van ghi Benchmark vao file log
         try:
             os.makedirs(THU_MUC_LOG, exist_ok=True)
 
@@ -82,3 +86,9 @@ def log(node_id, message, level="INFO"):
 
         except OSError:
             pass
+
+
+def get_logs(node_id):
+    """Lay ban sao log an toan."""
+    with KHOA_LOG:
+        return list(LOGS.get(node_id, []))
