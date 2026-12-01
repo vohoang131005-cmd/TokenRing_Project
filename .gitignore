@@ -40,3 +40,7 @@ desktop.ini
 *.tmp
 *.bak
 .vscode/
+
+# Runtime Token Ring
+shared_data/heartbeat_node_*.json
+shared_data/token_control.sqlite3*
