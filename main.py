@@ -5,9 +5,10 @@ import time
 import queue
 import os
 import json
+import uuid
 
 from config import TOTAL_NODES, TOKEN_SPEED
-from core.socket_handler import send_packet, start_server, broadcast_status
+from core.socket_handler import send_packet, start_server, broadcast_status, DashboardReporter
 from core.critical_section import access_critical_section
 
 from fault_tolerance.watchdog import Watchdog
@@ -67,8 +68,63 @@ class Node:
         self.token_lost_detector = TokenLostDetector(self.node_id, self)
         self.ui = TerminalUI(self.node_id, self.handle_user_input)
 
+        self.session_id = uuid.uuid4().hex[:8]
+        self.server_socket = None
+        self.dashboard_reporter = DashboardReporter(on_connect=self._build_monitor_sync)
+
         self.luu_clock()
         self.heartbeat_file = os.path.join(self.shared_dir, f"heartbeat_node_{self.node_id}.json")
+
+    def _on_server_ready(self, sock):
+        self.server_socket = sock
+
+    def close_server(self):
+        if self.server_socket is not None:
+            try:
+                self.server_socket.close()
+            except OSError:
+                pass
+            self.server_socket = None
+
+    def _build_monitor_state(self):
+        pkt = {
+            "type": "MONITOR_STATE",
+            "node_id": self.node_id,
+            "lamport_clock": self.lamport.time,
+            "vector_clock": list(self.vector_clock.vector),
+            "is_holding_token": self.is_holding_token,
+            "timestamp": time.time(),
+        }
+        return pkt
+
+    def _build_monitor_sync(self):
+        packets = [self._build_monitor_state()]
+        if self.is_holding_token:
+            packets.append({
+                "type": "MONITOR_TOKEN",
+                "holder_id": self.node_id,
+                "updated_by": self.node_id,
+                "updated_at": time.time(),
+            })
+        for seq, line in logger.get_recent_logs(self.node_id):
+            packets.append({
+                "type": "MONITOR_LOG",
+                "node_id": self.node_id,
+                "session_id": self.session_id,
+                "seq": seq,
+                "line": line,
+            })
+        return packets
+
+    def _on_log_line(self, node_id, seq, line):
+        if node_id == self.node_id:
+            self.dashboard_reporter.send({
+                "type": "MONITOR_LOG",
+                "node_id": node_id,
+                "session_id": self.session_id,
+                "seq": seq,
+                "line": line,
+            })
 
     def luu_clock(self):
         try:
@@ -82,21 +138,32 @@ class Node:
             with open(file_tam, "w", encoding="utf-8") as f:
                 json.dump(du_lieu, f, ensure_ascii=False)
             os.replace(file_tam, self.clock_file)
+            if not self.is_frozen:
+                self.dashboard_reporter.send(self._build_monitor_state())
         except Exception as e:
             logger.log(self.node_id, f"Loi luu Clock: {e}", "WARNING")
 
     def ghi_heartbeat(self):
+        if self.is_frozen:
+            return
         try:
             du_lieu = {"node_id": self.node_id, "timestamp": time.time()}
             file_tam = self.heartbeat_file + ".tmp"
             with open(file_tam, "w", encoding="utf-8") as f:
                 json.dump(du_lieu, f)
             os.replace(file_tam, self.heartbeat_file)
+            self.dashboard_reporter.send(self._build_monitor_state())
         except Exception:
             pass
 
     def dashboard_token_holder(self, holder_id):
         try:
+            self.dashboard_reporter.send({
+                "type": "MONITOR_TOKEN",
+                "holder_id": holder_id,
+                "updated_by": self.node_id,
+                "updated_at": time.time(),
+            })
             du_lieu = {
                 "holder_id": holder_id,
                 "updated_at": time.time(),
@@ -130,7 +197,14 @@ class Node:
         logger.log(self.node_id, f"Da them '{msg}' vao hang doi.", "SUCCESS")
 
     def start(self):
-        threading.Thread(target=start_server, args=(self.node_id, self.process_packet), daemon=True).start()
+        logger.set_log_callback(self._on_log_line)
+        self.dashboard_reporter.start()
+
+        threading.Thread(
+            target=start_server,
+            args=(self.node_id, self.process_packet, self._on_server_ready),
+            daemon=True,
+        ).start()
         threading.Thread(target=self.watchdog.run, daemon=True).start()
         threading.Thread(target=self.token_lost_detector.run, daemon=True).start()
         threading.Thread(target=self._heartbeat_loop, daemon=True).start()
@@ -147,8 +221,9 @@ class Node:
 
     def _heartbeat_loop(self):
         while True:
-            self.ghi_heartbeat()
-            time.sleep(5)
+            if not self.is_frozen:
+                self.ghi_heartbeat()
+            time.sleep(2)
 
     def process_packet(self, packet):
         if self.is_frozen:
@@ -236,6 +311,7 @@ class Node:
 
                     if data.strip().upper() == "TREO":
                         self.is_frozen = True
+                        self.close_server()
                         logger.log(self.node_id, "GIA LAP MAY BI TREO CUNG!", "ERROR")
                         self.ui.update_status("MAY DANG BI TREO CUNG...", False)
                         while True:
@@ -288,7 +364,10 @@ class Node:
             self.watchdog.stop_timer()
             self.is_holding_token = False
             self.token["status"] = "FREE"
-            self.ui.update_status("DANG DOI TOKEN...", False)
+            if self.is_frozen:
+                self.ui.update_status("MAY DANG BI TREO CUNG (Da ep nha Token)", False)
+            else:
+                self.ui.update_status("DANG DOI TOKEN...", False)
             self.send_token()
 
     def send_token(self, bypass_count=0):

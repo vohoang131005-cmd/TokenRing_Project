@@ -2,8 +2,14 @@
 import socket
 import json
 import time
+import queue
+import threading
+import config
 from config import HOSTS, PORTS, SOCKET_TIMEOUT, TOTAL_NODES
 from utils.logger import log
+
+DASHBOARD_HOST = getattr(config, "DASHBOARD_HOST", HOSTS[0])
+DASHBOARD_PORT = getattr(config, "DASHBOARD_PORT", 5050)
 
 def send_packet(node_id, to_node_id, packet):
     try:
@@ -31,18 +37,94 @@ def broadcast_status(sender_id, current_token_holder):
             except: 
                 pass
 
-def start_server(node_id, callback):
+def start_server(node_id, callback, on_server_ready=None):
     server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     server.bind(('0.0.0.0', PORTS[node_id]))
     server.listen(5)
+    if on_server_ready:
+        on_server_ready(server)
     log(node_id, f"Đang lắng nghe tại port {PORTS[node_id]}...", "SUCCESS")
     while True:
         try:
             conn, addr = server.accept()
+        except OSError:
+            break
+        try:
             data = conn.recv(4096).decode('utf-8')
             conn.close()
-            if data: 
+            if data:
                 callback(json.loads(data))
-        except: 
+        except Exception:
             pass
+
+
+class DashboardReporter:
+    """Gui trang thai heartbeat, clock, token va log ve Dashboard qua TCP (khong chan luong chinh)."""
+
+    def __init__(self, host=DASHBOARD_HOST, port=DASHBOARD_PORT, on_connect=None):
+        self.host = host
+        self.port = port
+        self.on_connect = on_connect
+        self._queue = queue.Queue(maxsize=500)
+        self._running = False
+
+    def start(self):
+        if self._running:
+            return
+        self._running = True
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def send(self, packet):
+        if not self._running:
+            return
+        try:
+            self._queue.put_nowait(packet)
+        except queue.Full:
+            try:
+                self._queue.get_nowait()
+                self._queue.put_nowait(packet)
+            except queue.Empty:
+                pass
+
+    def _send_line(self, sock, packet):
+        payload = (json.dumps(packet, ensure_ascii=False) + "\n").encode("utf-8")
+        sock.sendall(payload)
+
+    def _run(self):
+        sock = None
+        while self._running:
+            if sock is None:
+                try:
+                    candidate = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                    candidate.settimeout(1.5)
+                    candidate.connect((self.host, self.port))
+                    candidate.settimeout(2.0)
+                    sock = candidate
+                    if self.on_connect:
+                        for pkt in self.on_connect():
+                            self._send_line(sock, pkt)
+                except OSError:
+                    if sock is not None:
+                        try:
+                            sock.close()
+                        except OSError:
+                            pass
+                        sock = None
+                    time.sleep(2.0)
+                    continue
+
+            try:
+                pkt = self._queue.get(timeout=1.0)
+            except queue.Empty:
+                continue
+
+            try:
+                self._send_line(sock, pkt)
+            except OSError:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+                sock = None
+                time.sleep(2.0)

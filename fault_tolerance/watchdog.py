@@ -28,8 +28,6 @@ class Watchdog:
 
     def force_release(self):
         self.stop_timer()
-        # Khong giai phong neu node dang bi treo cung
         if getattr(self.node, 'is_frozen', False):
-            log(self.node_id, "WATCHDOG: Node dang treo cung, khong the giai phong!", "ERROR")
-            return
+            log(self.node_id, "WATCHDOG: Phat hien Node bi treo, cuong che giai phong Token!", "WARNING")
         self.node.release_token()
