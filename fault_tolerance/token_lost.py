@@ -26,22 +26,31 @@ class TokenLostDetector:
                 continue
                 
             elapsed = time.time() - self.last_seen_time
-            # Nếu quá 30s không thấy Token VÀ chưa tạo Token mới VÀ không phải là máy đang giữ Token
-            if elapsed > TOKEN_LOST_TIMEOUT and not self.node.is_holding_token and not self.has_created_token:
+            # Gian lech timeout theo node_id de tranh nhieu node cung luc tao Token trung
+            effective_timeout = TOKEN_LOST_TIMEOUT + self.node_id * 2
+            if elapsed > effective_timeout and not self.node.is_holding_token and not self.has_created_token:
                 log(self.node_id, f"TOKEN LOST: Quá {TOKEN_LOST_TIMEOUT}s không thấy Token! Tạo Token mới...", "ERROR")
-                self.create_new_token()
                 self.has_created_token = True
+                self.create_new_token()
 
     def create_new_token(self):
-        self.last_seen_time = time.time()
-        next_epoch = self.node.token.get("epoch", 0) + 1
-        # Gắn UUID mới và tăng epoch để thắng các bản Token cũ đã chết
-        self.node.token = {
-            "type": "TOKEN",
-            "status": "FREE",
-            "holder_id": self.node_id,
-            "uuid": str(uuid.uuid4()),
-            "epoch": next_epoch,
-        }
-        self.node.dashboard_token_holder(self.node_id)
-        self.node.send_token()
+        lock = getattr(self.node, "_send_lock", None)
+        if lock:
+            lock.acquire()
+        try:
+            self.last_seen_time = time.time()
+            self.node._has_seen_token = True
+            next_epoch = self.node.token.get("epoch", 0) + 1
+            # Gắn UUID mới và tăng epoch để thắng các bản Token cũ đã chết
+            self.node.token = {
+                "type": "TOKEN",
+                "status": "FREE",
+                "holder_id": self.node_id,
+                "uuid": str(uuid.uuid4()),
+                "epoch": next_epoch,
+            }
+            self.node.dashboard_token_holder(self.node_id)
+            self.node.send_token()
+        finally:
+            if lock:
+                lock.release()

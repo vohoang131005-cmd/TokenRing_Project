@@ -55,7 +55,9 @@ class Node:
 
         self.is_holding_token = False
         self.is_frozen = False
+        self._has_seen_token = False
         self._last_holder = -1
+        self._send_lock = threading.RLock()
 
         self.lamport = LamportClock()
         self.vector_clock = VectorClock(node_id, TOTAL_NODES)
@@ -216,9 +218,15 @@ class Node:
         threading.Thread(target=send_join_request, args=(self.node_id, TOTAL_NODES), daemon=True).start()
 
         if self.node_id == 0:
-            threading.Timer(5.0, self.send_token).start()
+            threading.Timer(5.0, self._send_initial_token).start()
 
         self.ui.run()
+
+    def _send_initial_token(self):
+        with self._send_lock:
+            if not self._has_seen_token and not self.is_holding_token and not self.is_frozen:
+                self._has_seen_token = True
+                self.send_token()
 
     def _heartbeat_loop(self):
         while True:
@@ -253,17 +261,14 @@ class Node:
 
         if packet_type == "STATUS_UPDATE":
             holder = packet["token_holder"]
-            if self._last_holder == holder:
+            if holder == self.node_id or self._last_holder == holder:
                 return
             self._last_holder = holder
-
-            if holder == self.node_id:
-                self.ui.update_status(f"DANG GIU TOKEN (Lamport: {self.lamport.time})", True)
-            else:
-                self.ui.update_status(f"DANG DOI TOKEN (Token o Node {holder})", False)
+            self.ui.update_status(f"DANG DOI TOKEN (Token o Node {holder})", False)
             return
 
         if packet_type == "TOKEN":
+            self._has_seen_token = True
             old_uuid = self.token.get("uuid", "init")
             old_epoch = self.token.get("epoch", 0)
             self.token, incoming_discarded = resolve_token_conflict(self.node_id, self.token, packet)
@@ -373,43 +378,50 @@ class Node:
             self.send_token()
 
     def send_token(self, bypass_count=0):
-        if self.is_holding_token:
-            return
+        with self._send_lock:
+            if self.is_holding_token:
+                return
 
-        if bypass_count >= TOTAL_NODES - 1:
-            logger.log(self.node_id, "TAT CA NODE DEU CHET! Dung gui Token.", "ERROR")
-            return
+            if bypass_count >= TOTAL_NODES - 1:
+                logger.log(self.node_id, "TAT CA NODE DEU CHET! Dung gui Token.", "ERROR")
+                return
 
-        # Khong bao gio gui Token cho chinh minh khi TOTAL_NODES > 1 de tranh vong lap vo tan
-        if TOTAL_NODES > 1 and self.next_node == self.node_id:
-            self.next_node = (self.node_id + 1) % TOTAL_NODES
-            logger.log(self.node_id, f"Tranh loopback: reset next_node = {self.next_node}", "WARNING")
+            # Khong bao gio gui Token cho chinh minh khi TOTAL_NODES > 1 de tranh vong lap vo tan
+            if TOTAL_NODES > 1 and self.next_node == self.node_id:
+                self.next_node = (self.node_id + 1) % TOTAL_NODES
+                logger.log(self.node_id, f"Tranh loopback: reset next_node = {self.next_node}", "WARNING")
 
-        time.sleep(TOKEN_SPEED)
+            target_node = self.next_node
 
-        self.token["lamport_time"] = self.lamport.tick()
-        self.token["vector_clock"] = self.vector_clock.tick()
-        self.luu_clock()
-        self.token["holder_id"] = self.next_node
+            time.sleep(TOKEN_SPEED)
 
-        max_retries = 3
-        success = False
+            self.token["lamport_time"] = self.lamport.tick()
+            self.token["vector_clock"] = self.vector_clock.tick()
+            self.luu_clock()
+            self.token["holder_id"] = target_node
 
-        for attempt in range(max_retries):
-            success = send_packet(self.node_id, self.next_node, self.token)
-            if success:
-                break
-            if attempt < max_retries - 1:
-                time.sleep(1)
+            max_retries = 3
+            success = False
 
-        if not success:
-            self.next_node = handle_bypass(
-                self.node_id,
-                self.next_node,
-                TOTAL_NODES,
-                self.ui.update_status
-            )
-            self.send_token(bypass_count + 1)
+            if not self.is_frozen and not self.is_holding_token:
+                self._last_holder = target_node
+                self.ui.update_status(f"DANG DOI TOKEN (Token o Node {target_node})", False)
+
+            for attempt in range(max_retries):
+                success = send_packet(self.node_id, target_node, self.token)
+                if success:
+                    break
+                if attempt < max_retries - 1:
+                    time.sleep(1)
+
+            if not success:
+                self.next_node = handle_bypass(
+                    self.node_id,
+                    target_node,
+                    TOTAL_NODES,
+                    self.ui.update_status
+                )
+                self.send_token(bypass_count + 1)
 
 
 if __name__ == "__main__":

@@ -22,39 +22,63 @@ def send_packet(node_id, to_node_id, packet):
     except Exception:
         return False
 
-def broadcast_status(sender_id, current_token_holder):
-    """Gửi thông báo trạng thái cho tất cả các máy"""
+def _broadcast_status_worker(sender_id, current_token_holder):
     packet = {"type": "STATUS_UPDATE", "token_holder": current_token_holder}
     for i in range(TOTAL_NODES):
-        if i != sender_id: # Không gửi cho chính mình
+        if i != sender_id:  # Khong gui cho chinh minh
             try:
                 client = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                client.settimeout(0.1) 
+                client.settimeout(0.1)
                 client.connect((HOSTS[i], PORTS[i]))
                 client.sendall(json.dumps(packet).encode('utf-8'))
                 client.close()
-                time.sleep(0.05) # Giãn cách thời gian gửi để tránh dồn ứ
-            except: 
+            except Exception:
                 pass
+
+
+def broadcast_status(sender_id, current_token_holder):
+    """Gui thong bao trang thai cho tat ca cac may (bat dong bo, khong chan luong xu ly)."""
+    threading.Thread(
+        target=_broadcast_status_worker,
+        args=(sender_id, current_token_holder),
+        daemon=True,
+    ).start()
+
 
 def start_server(node_id, callback, on_server_ready=None):
     server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     server.bind(('0.0.0.0', PORTS[node_id]))
-    server.listen(5)
+    server.listen(32)
     if on_server_ready:
         on_server_ready(server)
     log(node_id, f"Đang lắng nghe tại port {PORTS[node_id]}...", "SUCCESS")
+
+    pkt_queue = queue.Queue()
+
+    def _worker():
+        while True:
+            pkt = pkt_queue.get()
+            if pkt is None:
+                break
+            try:
+                callback(pkt)
+            except Exception:
+                pass
+
+    threading.Thread(target=_worker, daemon=True).start()
+
     while True:
         try:
             conn, addr = server.accept()
         except OSError:
+            pkt_queue.put(None)
             break
         try:
             data = conn.recv(4096).decode('utf-8')
             conn.close()
             if data:
-                callback(json.loads(data))
+                pkt_queue.put(json.loads(data))
         except Exception:
             pass
 
