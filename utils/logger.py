@@ -7,8 +7,24 @@ import threading
 import unicodedata
 
 LOGS = {}
+LOG_HISTORY = {}
+LOG_SEQ = {}
+_LOG_CALLBACK = None
 
 KHOA_LOG = threading.Lock()
+
+
+def set_log_callback(callback):
+    """Dang ky ham goi lai moi khi co dong log moi."""
+    global _LOG_CALLBACK
+    with KHOA_LOG:
+        _LOG_CALLBACK = callback
+
+
+def get_recent_logs(node_id):
+    """Lay danh sach (seq, dong_log) gan nhat cua mot Node."""
+    with KHOA_LOG:
+        return list(LOG_HISTORY.get(node_id, []))
 
 THU_MUC_GOC = os.path.dirname(
     os.path.dirname(os.path.abspath(__file__))
@@ -60,6 +76,15 @@ def log(node_id, message, level="INFO"):
         if len(LOGS[node_id]) > 15:
             LOGS[node_id].pop(0)
 
+        seq = LOG_SEQ.get(node_id, 0)
+        LOG_SEQ[node_id] = seq + 1
+        history = LOG_HISTORY.setdefault(node_id, [])
+        history.append((seq, dong_log))
+        if len(history) > 200:
+            history.pop(0)
+
+        callback = _LOG_CALLBACK
+
         # Ghi log vao file cho Dashboard
         try:
             os.makedirs(THU_MUC_LOG, exist_ok=True)
@@ -78,4 +103,10 @@ def log(node_id, message, level="INFO"):
                 tep.write(dong_log + "\n")
                 tep.flush()
         except OSError:
+            pass
+
+    if callback:
+        try:
+            callback(node_id, seq, dong_log)
+        except Exception:
             pass
