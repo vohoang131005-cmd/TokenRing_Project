@@ -598,8 +598,21 @@ class Node:
             if self._token_alive(old, peers):
                 return
 
-            # Node ID nho nhat duoc uu tien
-            if self.node_id != min(peers):
+            # Chon Node song ke tiep sau owner cu (neu khoi tao moi thi chon min(peers))
+            prev_owner = old.get("owner") if old else None
+            if isinstance(prev_owner, int):
+                elected = next(
+                    (
+                        (prev_owner + offset) % TOTAL_NODES
+                        for offset in range(1, TOTAL_NODES + 1)
+                        if (prev_owner + offset) % TOTAL_NODES in peers
+                    ),
+                    min(peers)
+                )
+            else:
+                elected = min(peers)
+
+            if self.node_id != elected:
                 return
 
             value, vector = self._clocks()
