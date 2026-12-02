@@ -34,6 +34,14 @@ class TokenLostDetector:
 
     def create_new_token(self):
         self.last_seen_time = time.time()
-        # Gắn UUID mới cho Token
-        self.node.token = {"type": "TOKEN", "status": "FREE", "holder_id": self.node_id, "uuid": str(uuid.uuid4())}
+        next_epoch = self.node.token.get("epoch", 0) + 1
+        # Gắn UUID mới và tăng epoch để thắng các bản Token cũ đã chết
+        self.node.token = {
+            "type": "TOKEN",
+            "status": "FREE",
+            "holder_id": self.node_id,
+            "uuid": str(uuid.uuid4()),
+            "epoch": next_epoch,
+        }
+        self.node.dashboard_token_holder(self.node_id)
         self.node.send_token()

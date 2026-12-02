@@ -48,6 +48,7 @@ class Node:
             "status": "FREE",
             "holder_id": node_id,
             "uuid": "init",
+            "epoch": 0,
             "lamport_time": 0,
             "vector_clock": [0] * TOTAL_NODES
         }
@@ -264,18 +265,16 @@ class Node:
 
         if packet_type == "TOKEN":
             old_uuid = self.token.get("uuid", "init")
+            old_epoch = self.token.get("epoch", 0)
             self.token, incoming_discarded = resolve_token_conflict(self.node_id, self.token, packet)
             new_uuid = self.token.get("uuid", "init")
+            new_epoch = self.token.get("epoch", 0)
 
-            # Neu Token hien tai bi huy (UUID thay doi) va node khong giu Token,
-            # gui Token hop le di tiep de khong mat Token khoi vong
-            if old_uuid != new_uuid and not self.is_holding_token:
-                logger.log(self.node_id, "Token cu bi huy, gui Token hop le di tiep.", "WARNING")
-                self.send_token()
+            if incoming_discarded or self.is_holding_token:
                 return
 
-            if incoming_discarded and not self.is_holding_token:
-                return
+            if (old_uuid != new_uuid or old_epoch != new_epoch) and old_uuid != "init":
+                logger.log(self.node_id, "Token cu bi huy, cap nhat va chuyen tiep Token hop le.", "WARNING")
 
             # Neu next_node dang tro vao chinh minh (do bypass truoc do), tu dong khoi phuc next_node
             if TOTAL_NODES > 1 and self.next_node == self.node_id:
@@ -410,8 +409,6 @@ class Node:
                 TOTAL_NODES,
                 self.ui.update_status
             )
-            self._last_holder = self.next_node
-            broadcast_status(self.node_id, self.next_node)
             self.send_token(bypass_count + 1)
 
 
