@@ -1,29 +1,101 @@
+
 # applications/app_file.py
-import os
+
 import time
 from utils.logger import log
 
-ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SHARED_DIR = os.path.join(ROOT_DIR, "shared_data")
+
+# ==========================================
+# GHI DU LIEU FILE
+# ==========================================
+
+def write_shared_file(
+    node_id,
+    data,
+    data_sync,
+    token
+):
+
+    data = data.strip()
+
+    if not data:
+
+        raise ValueError(
+            "Noi dung khong duoc de trong"
+        )
+
+    if len(data.encode("utf-8")) > 4096:
+
+        raise ValueError(
+            "Noi dung vuot qua 4096 bytes"
+        )
+
+    if data_sync.node_id != node_id:
+
+        raise ValueError(
+            "Kho du lieu khong thuoc Node nay"
+        )
+
+    log(
+        node_id,
+        f"DANG GHI FILE: {data}",
+        "WARNING"
+    )
+
+    # Gia lap thoi gian ghi
+    time.sleep(2)
+
+    # Tao su kien FILE
+    event = data_sync.add_event(
+        "FILE",
+        data,
+        token
+    )
+
+    log(
+        node_id,
+        "Ghi file cuc bo thanh cong!",
+        "SUCCESS"
+    )
+
+    return event
 
 
-def write_shared_file(node_id, data):
-    """Ghi dữ liệu vào file dùng chung và file riêng của Node"""
-    node_data_dir = os.path.join(SHARED_DIR, "node_data")
-    os.makedirs(SHARED_DIR, exist_ok=True)
-    os.makedirs(node_data_dir, exist_ok=True)
-    
-    file_chung = os.path.join(SHARED_DIR, "shared_data.txt")
-    file_rieng = os.path.join(node_data_dir, f"node_{node_id}.txt")
-    
-    log(node_id, f"DANG GHI FILE: {data}", "WARNING")
-    time.sleep(2) # Giả lập thời gian ghi
-    
-    dong_du_lieu = f"[Node {node_id}] {data}\n"
-    
-    with open(file_chung, "a", encoding="utf-8") as f:
-        f.write(dong_du_lieu)
-    with open(file_rieng, "a", encoding="utf-8") as f:
-        f.write(dong_du_lieu)
-        
-    log(node_id, "Ghi file thành công!", "SUCCESS")
+# ==========================================
+# DOC DU LIEU FILE CUA TAT CA NODE
+# ==========================================
+
+def read_shared_file(data_sync):
+
+    events = data_sync.get_events(
+        "FILE"
+    )
+
+    return "".join(
+
+        f"[Node {event['node_id']}] "
+        f"{event['data']}\n"
+
+        for event in events
+    )
+
+
+# ==========================================
+# DOC DU LIEU RIENG CUA MOT NODE
+# ==========================================
+
+def read_node_file(data_sync, node_id):
+
+    events = data_sync.get_events(
+        "FILE"
+    )
+
+    return "".join(
+
+        f"[Node {event['node_id']}] "
+        f"{event['data']}\n"
+
+        for event in events
+
+        if event["node_id"] == node_id
+    )

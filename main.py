@@ -2,34 +2,37 @@
 # main.py
 
 import os
+import argparse
 import sys
 import time
 import uuid
 import queue
-import sqlite3
 import threading
 
-from config import (
-    TOTAL_NODES,
-    TOKEN_SPEED,
-    TOKEN_LOST_TIMEOUT
-)
+from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor
+
+from config import TOTAL_NODES, TOKEN_SPEED, MODE
 
 from core.socket_handler import (
-    send_packet,
-    start_server
+    start_server,
+    request_packet,
+    send_packet
 )
 
-from fault_tolerance.token_state import (
-    TokenState,
-    SHARED,
-    active_nodes,
-    same_token,
-    write_json
-)
+from core.heartbeat import Heartbeat
+from core.data_sync import DataSync
+from core.data_replication import DataReplication
+from core.data_views import DataViews
+from core.metrics import Metrics
 
-from fault_tolerance.token_duplicate import resolve_token_conflict
-from fault_tolerance.token_lost import TokenLostDetector
+from fault_tolerance.peer_token import PeerTokenState
+from fault_tolerance.leader_election import LeaderElection
+from fault_tolerance.token_lost import PeerTokenLostDetector
+from fault_tolerance.token_duplicate import (
+    accept_peer_token,
+    is_valid_ack
+)
 from fault_tolerance.watchdog import Watchdog
 
 from distributed_properties.lamport_clock import LamportClock
@@ -42,40 +45,68 @@ from applications.app_game import play_game
 from applications.app_blockchain import add_block
 
 import utils.logger as logger
+
 from utils.ui import TerminalUI
+
+
+# ==============================================
+# CAU HINH
+# ==============================================
+
+ROOT_DIR = Path(__file__).resolve().parent
+
+DISPLAY_INTERVAL = 0.15
+
+POSITION_TIMEOUT = 3.0
 
 
 class Node:
 
-    def __init__(self, node_id):
+    # ==========================================
+    # KHOI TAO NODE
+    # ==========================================
+
+    def __init__(self, node_id, headless=False):
 
         if not 0 <= node_id < TOTAL_NODES:
             raise ValueError("Node ID khong hop le")
 
         self.node_id = node_id
+        self.headless = headless
 
-        self.next_node = (
-            node_id + 1
-        ) % TOTAL_NODES
+        self.next_node = (node_id + 1) % TOTAL_NODES
 
+        # Session rieng cho moi lan khoi dong
+        self.session_id = uuid.uuid4().hex
+
+        # Benchmark va Mutual Exclusion
+        self.metrics = Metrics(
+            self.node_id,
+            self.session_id
+        )
+
+        # Hang doi yeu cau
         self.data_queue = queue.Queue()
-        self._packets = queue.Queue()
-
-        self._session_id = uuid.uuid4().hex
-
-        self._monitor_stop = threading.Event()
-        self._server_ready = threading.Event()
-        self._server_finished = threading.Event()
-
-        self._heartbeat_lock = threading.Lock()
-        self._clock_lock = threading.RLock()
 
         self.is_frozen = False
 
+        # Quan ly luong
+        self._monitor_stop = threading.Event()
+        self._server_ready = threading.Event()
+        self._clock_lock = threading.RLock()
+
         self._known_down = set()
         self._last_peers = None
+        self._last_handled = None
 
-        # Dong ho logic
+        # Quan ly vi tri Token cho giao dien
+        self._position_lock = threading.RLock()
+        self._token_position = None
+
+        # ======================================
+        # LAMPORT CLOCK VA VECTOR CLOCK
+        # ======================================
+
         self.lamport = LamportClock()
 
         self.vector_clock = VectorClock(
@@ -83,37 +114,110 @@ class Node:
             TOTAL_NODES
         )
 
-        # Quan ly trang thai Token
-        self.control = TokenState()
+        # ======================================
+        # QUAN LY TOKEN PHAN TAN
+        # ======================================
+
+        epoch_path = (
+            ROOT_DIR
+            / "runtime"
+            / MODE
+            / f"node_{node_id}"
+            / "epoch.json"
+        )
+
+        self.control = PeerTokenState(
+            node_id,
+            self.session_id,
+            epoch_path
+        )
+
+        # ======================================
+        # WATCHDOG
+        # ======================================
 
         self.watchdog = Watchdog(
             node_id,
             self
         )
 
-        self.token_lost_detector = TokenLostDetector(
+        # ======================================
+        # HEARTBEAT
+        # ======================================
+
+        self.heartbeat = Heartbeat(
             node_id,
-            self
+            self.session_id,
+            self.snapshot
         )
 
-        self.ui = TerminalUI(
+        # ======================================
+        # DATA SYNC
+        # ======================================
+
+        self.data_sync = DataSync(
+            node_id
+        )
+
+        # ======================================
+        # DATA VIEWS - XUAT FILE RIENG
+        # ======================================
+
+        self.data_views = DataViews(
+            self.data_sync
+        )
+
+        # ======================================
+        # DATA REPLICATION
+        # ======================================
+
+        self.data_replication = DataReplication(
             node_id,
-            self.handle_user_input
+            self.session_id,
+            self.data_sync,
+            self.heartbeat
         )
 
-        self.heartbeat_file = os.path.join(
-            SHARED,
-            f"heartbeat_node_{node_id}.json"
+        # ======================================
+        # TOKEN LOST
+        # ======================================
+
+        self.token_lost_detector = PeerTokenLostDetector(
+            node_id,
+            self.heartbeat,
+            self.control,
+            self._monitor_stop,
+            self.recover_token
         )
 
-        self.clock_file = os.path.join(
-            SHARED,
-            f"clock_node_{node_id}.json"
+        # ======================================
+        # LEADER ELECTION
+        # ======================================
+
+        self.election = LeaderElection(
+            node_id,
+            self.session_id,
+            self.heartbeat,
+            self.control,
+            self.token_lost_detector.can_prepare
         )
 
-    # ==============================================
+        # ======================================
+        # TERMINAL UI
+        # ======================================
+
+        self.ui = (
+            None
+            if headless
+            else TerminalUI(
+                node_id,
+                self.handle_user_input
+            )
+        )
+
+    # ==========================================
     # LOGGER
-    # ==============================================
+    # ==========================================
 
     def log(self, message, level="INFO"):
 
@@ -123,9 +227,9 @@ class Node:
             level
         )
 
-    # ==============================================
-    # KIEM TRA NODE DANG HOAT DONG
-    # ==============================================
+    # ==========================================
+    # KIEM TRA TRANG THAI NODE
+    # ==========================================
 
     def _online(self):
 
@@ -135,35 +239,20 @@ class Node:
             and not self._monitor_stop.is_set()
         )
 
-    # ==============================================
-    # KIEM TRA QUYEN SO HUU TOKEN
-    # ==============================================
-
-    def _mine(self, state):
-
-        return bool(
-            state
-            and state.get("owner") == self.node_id
-            and state.get("session") == self._session_id
-        )
-
-    # ==============================================
-    # THU TU CAC NODE TRONG VONG
-    # ==============================================
+    # ==========================================
+    # THU TU CAC NODE TRONG VONG TOKEN
+    # ==========================================
 
     def _ordered(self):
 
         return [
             (self.node_id + offset) % TOTAL_NODES
-            for offset in range(
-                1,
-                TOTAL_NODES + 1
-            )
+            for offset in range(1, TOTAL_NODES)
         ]
 
-    # ==============================================
-    # DOC DONG HO LOGIC
-    # ==============================================
+    # ==========================================
+    # LAMPORT CLOCK VA VECTOR CLOCK
+    # ==========================================
 
     def _clocks(self):
 
@@ -174,15 +263,11 @@ class Node:
                 list(self.vector_clock.vector)
             )
 
-    # ==============================================
-    # CAP NHAT DONG HO LOGIC
-    # ==============================================
-
     def _tick(self, packet=None):
 
         with self._clock_lock:
 
-            if packet:
+            if packet is not None:
 
                 self.lamport.update(
                     packet.get("lamport_time", 0)
@@ -200,701 +285,609 @@ class Node:
                 self.lamport.tick()
                 self.vector_clock.tick()
 
-            value, vector = self._clocks()
+            return self._clocks()
 
-            try:
+    # ==========================================
+    # SNAPSHOT TRANG THAI NODE
+    # ==========================================
 
-                write_json(
-                    self.clock_file,
-                    {
-                        "node_id": self.node_id,
-                        "lamport_clock": value,
-                        "vector_clock": vector,
-                        "updated_at": time.time()
-                    },
-                    self._session_id
-                )
+    def snapshot(self):
 
-            except OSError as exc:
+        data = self.control.snapshot()
 
-                self.log(
-                    f"Loi luu Clock: {exc}",
-                    "WARNING"
-                )
+        lamport, vector = self._clocks()
 
-            return value, vector
+        if self.is_frozen:
+            state = "FROZEN"
 
-    # ==============================================
-    # HEARTBEAT VA DONG BO GIAO DIEN
-    # ==============================================
+        elif self._online():
+            state = "ONLINE"
 
-    def _heartbeat(self, stopped=False):
+        else:
+            state = "OFFLINE"
 
-        with self._heartbeat_lock:
+        data.update(
+            node_id=self.node_id,
+            session_id=self.session_id,
+            state=state,
+            lamport_clock=lamport,
+            vector_clock=vector,
+            token_uuid=data["uuid"],
+            next_node=self.next_node,
+            queue_size=self.data_queue.qsize()
+        )
 
-            if stopped or self._monitor_stop.is_set():
+        return data
 
-                state = "OFFLINE"
+    # ==========================================
+    # CAP NHAT VI TRI TOKEN CHO GIAO DIEN
+    # ==========================================
 
-            elif self.is_frozen:
+    def _observe_token(self, packet):
 
-                state = "FROZEN"
+        if not isinstance(packet, dict):
+            return False
 
-            elif self._online():
+        state = self.control.snapshot()
 
-                state = "ONLINE"
+        epoch = packet.get("epoch")
+        token_uuid = packet.get("uuid")
+        seq = packet.get("seq")
+        owner = packet.get("owner")
+        session = packet.get("session")
 
-            else:
+        # Kiem tra Epoch, UUID, Sequence
+        if (
+            type(epoch) is not int
+            or epoch <= 0
+            or epoch != state["epoch"]
+            or token_uuid != state["uuid"]
+            or not isinstance(token_uuid, str)
+            or not token_uuid
+            or type(seq) is not int
+            or seq < 0
+            or type(owner) is not int
+            or not 0 <= owner < TOTAL_NODES
+            or not isinstance(session, str)
+            or not session
+        ):
+            return False
 
-                state = "OFFLINE"
+        # Kiem tra Session cua Node
+        if owner == self.node_id:
 
-            peers = active_nodes()
+            if session != self.session_id:
+                return False
 
-            if state == "ONLINE":
+        else:
 
-                peers[self.node_id] = {
-                    "session_id": self._session_id
-                }
-
-            # Tim Node ke tiep con hoat dong
-            self.next_node = next(
-                (
-                    i for i in self._ordered()
-                    if i in peers
-                ),
-                self.node_id
+            peer = self.heartbeat.active_nodes().get(
+                owner
             )
 
-            try:
+            if (
+                peer is None
+                or peer["session_id"] != session
+            ):
+                return False
 
-                token = self.control.read()
+        # Chi chap nhan vi tri Token moi hon
+        with self._position_lock:
 
-            except sqlite3.Error:
+            previous = self._token_position
 
-                token = None
+            if (
+                previous is not None
+                and previous["epoch"] == epoch
+                and previous["uuid"] == token_uuid
+                and previous["seq"] >= seq
+            ):
+                return False
 
-            owner = (
-                token.get("owner")
-                if token
-                else None
-            )
-
-            known = bool(
-                token
-                and owner in peers
-                and peers[owner].get("session_id")
-                == token.get("session")
-            )
-
-            # Khong hien thi Token cu da qua han
-            if known and token.get("phase") != "BUSY":
-
-                known = (
-                    time.time() - token["updated_at"]
-                    <= TOKEN_LOST_TIMEOUT
-                )
-
-            phase = "UNKNOWN"
-
-            if known:
-
-                if self._mine(token):
-
-                    phase = {
-                        "HELD": "HOLDING",
-                        "BUSY": "BUSY",
-                        "IN_FLIGHT": "SENDING"
-                    }.get(
-                        token["phase"],
-                        "UNKNOWN"
-                    )
-
-                else:
-
-                    phase = "WAITING"
-
-            value, vector = self._clocks()
-
-            data = {
-                "schema_version": 2,
-                "protocol": 3,
-                "node_id": self.node_id,
-                "session_id": self._session_id,
-                "pid": os.getpid(),
-                "updated_at": time.time(),
-                "state": state,
-                "phase": phase,
-                "lamport_clock": value,
-                "vector_clock": vector,
-                "token_uuid": (
-                    token["uuid"]
-                    if known
-                    else None
-                ),
-                "epoch": (
-                    token["epoch"]
-                    if known
-                    else None
-                ),
-                "next_node": self.next_node,
-                "queue_size": self.data_queue.qsize()
+            self._token_position = {
+                "epoch": epoch,
+                "uuid": token_uuid,
+                "seq": seq,
+                "owner": owner,
+                "session": session,
+                "updated_at": time.monotonic()
             }
 
-            try:
+        return True
 
-                write_json(
-                    self.heartbeat_file,
-                    data,
-                    self._session_id
-                )
+    # ==========================================
+    # THONG BAO VI TRI TOKEN CHO CAC NODE
+    # ==========================================
 
-            except OSError:
+    def _announce_token(self, token):
 
-                pass
+        self._observe_token(token)
 
-            # Node bi treo hoac da dung
-            if state != "ONLINE":
+        # Goi tin chi phuc vu hien thi
+        # Khong cap quyen truy cap vung gang
+        packet = {
+            "type": "TOKEN_POSITION",
+            "epoch": token["epoch"],
+            "uuid": token["uuid"],
+            "seq": token["seq"],
+            "owner": token["owner"],
+            "session": token["session"]
+        }
 
-                if state == "FROZEN":
+        def broadcast():
 
-                    self.ui.update_status(
-                        "MAY DANG BI TREO CUNG...",
-                        False
-                    )
-
+            if not self._online():
                 return
 
-            # Cap nhat TECH INFO
-            self.ui.update_tech_info(
-                value,
-                data["token_uuid"] or "?",
-                vector
-            )
+            peers = self.heartbeat.active_nodes()
 
-            # Cap nhat trang thai Token
-            if not known:
-
-                self.ui.update_status(
-                    "CHUA XAC DINH TOKEN / DANG PHUC HOI",
-                    False
-                )
-
-            elif token["phase"] == "IN_FLIGHT":
-
-                self.ui.update_status(
-                    f"TOKEN DANG CHUYEN TOI NODE {owner} "
-                    "(CHUA XAC NHAN)",
-                    False
-                )
-
-            elif self._mine(token):
-
-                text = (
-                    "DANG XU LY VUNG GANG"
-                    if phase == "BUSY"
-                    else "SAN SANG GHI"
-                )
-
-                self.ui.update_status(
-                    text,
-                    True
-                )
-
-            else:
-
-                self.ui.update_status(
-                    f"DANG DOI TOKEN (Token o Node {owner})",
-                    False
-                )
-
-            # Phat hien Node tham gia lai
-            peer_sessions = {
-                i: p["session_id"]
-                for i, p in peers.items()
+            targets = [
+                i for i in peers
                 if i != self.node_id
-            }
+            ]
 
-            if self._last_peers is not None:
+            if not targets:
+                return
 
-                for i, session in peer_sessions.items():
+            def notify(target):
 
-                    if self._last_peers.get(i) != session:
+                try:
 
-                        self.log(
-                            f"Node {i} JOIN lai vong tron!",
-                            "SUCCESS"
-                        )
+                    send_packet(
+                        self.node_id,
+                        target,
+                        packet
+                    )
 
-            self._last_peers = peer_sessions
+                except Exception:
 
-    # ==============================================
-    # HEARTBEAT DINH KY
-    # ==============================================
+                    # Loi thong bao giao dien
+                    # khong lam dung Token that
+                    pass
 
-    def _heartbeat_loop(self):
+            with ThreadPoolExecutor(
+                max_workers=len(targets)
+            ) as executor:
 
-        while not self._monitor_stop.is_set():
+                list(
+                    executor.map(
+                        notify,
+                        targets
+                    )
+                )
 
-            self._heartbeat()
-
-            self._monitor_stop.wait(0.5)
-
-    # ==============================================
-    # KHOI DONG SERVER TCP
-    # ==============================================
-
-    def _run_server(self):
-
-        try:
-
-            start_server(
-                self.node_id,
-                self.process_packet,
-                lambda: (
-                    self.is_frozen
-                    or self._monitor_stop.is_set()
-                ),
-                self._server_ready
-            )
-
-        except OSError as exc:
-
-            self.log(
-                f"Loi Server: {exc}",
-                "ERROR"
-            )
-
-        finally:
-
-            self._server_finished.set()
-
-    # ==============================================
-    # NHAN YEU CAU TU NGUOI DUNG
-    # ==============================================
-
-    def handle_user_input(self, msg):
-
-        if self._online():
-
-            self.data_queue.put(msg)
-
-            self._tick()
-
-            self.log(
-                f"Da them '{msg}' vao hang doi.",
-                "SUCCESS"
-            )
-
-    # ==============================================
-    # KHOI DONG NODE
-    # ==============================================
-
-    def start(self):
-
+        # Khong chan luong truyen Token
         threading.Thread(
-            target=self._run_server,
+            target=broadcast,
             daemon=True
         ).start()
 
-        # Doi Server mo cong thanh cong
-        while not self._server_ready.wait(0.05):
+    # ==========================================
+    # DONG BO EPOCH KHI NODE JOIN LAI
+    # ==========================================
 
-            if self._server_finished.is_set():
+    def _sync_epoch(self):
 
-                raise RuntimeError(
-                    "Khong mo duoc cong TCP cua Node"
+        peers = self.heartbeat.active_nodes()
+
+        epochs = []
+
+        for peer in peers.values():
+
+            snapshot = peer.get("snapshot", {})
+
+            epoch = snapshot.get("epoch", 0)
+
+            token_uuid = snapshot.get("uuid")
+
+            if (
+                type(epoch) is int
+                and epoch > 0
+                and isinstance(token_uuid, str)
+                and token_uuid
+            ):
+
+                epochs.append(
+                    (epoch, token_uuid)
                 )
 
-        self._tick()
+        if not epochs:
+            return
 
-        self.log(
-            "Node da khoi dong.",
-            "SUCCESS"
+        highest = max(
+            epoch for epoch, _ in epochs
         )
 
-        self._heartbeat()
+        uuids = {
+            token_uuid
+            for epoch, token_uuid in epochs
+            if epoch == highest
+        }
 
-        # Khoi dong cac luong xu ly
-        for target in (
-            self._heartbeat_loop,
-            self._worker,
-            self.token_lost_detector.run
+        # Khong tu chon UUID khi co xung dot
+        if len(uuids) != 1:
+            return
+
+        token_uuid = next(iter(uuids))
+
+        if self.control.adopt_epoch(
+            highest,
+            token_uuid
         ):
 
-            threading.Thread(
-                target=target,
-                daemon=True
-            ).start()
+            # Xoa vi tri Token thuoc Epoch cu
+            with self._position_lock:
 
-        try:
+                previous = self._token_position
 
-            self.ui.run()
+                if (
+                    previous is not None
+                    and (
+                        previous["epoch"] != highest
+                        or previous["uuid"] != token_uuid
+                    )
+                ):
 
-        finally:
+                    self._token_position = None
 
-            self._monitor_stop.set()
+            self.log(
+                f"Dong bo Epoch {highest}, "
+                f"UUID={token_uuid[:8]}",
+                "SUCCESS"
+            )
 
-            self._heartbeat(stopped=True)
+    # ==========================================
+    # NHAN VA XU LY GOI TIN TCP
+    # ==========================================
 
-    # ==============================================
-    # PHUC HOI TOKEN
-    # ==============================================
+    def process_packet(self, packet):
 
-    @staticmethod
-    def _token_alive(state, peers):
+        if not self._online():
 
-        if not state:
-            return False
+            return {
+                "type": "ERROR",
+                "message": "NODE_NOT_READY"
+            }
 
-        owner = state.get("owner")
-        peer = peers.get(owner)
+        packet_type = packet.get("type")
 
-        if not peer or peer.get("session_id") != state.get("session"):
-            return False
+        # ======================================
+        # HEARTBEAT
+        # ======================================
 
-        return (
-            time.time() - state["updated_at"]
-            <= TOKEN_LOST_TIMEOUT
-        )
+        if packet_type == "PING":
 
-    def _requeue_front(self, data):
+            return self.heartbeat.handle(
+                packet
+            )
 
-        with self.data_queue.mutex:
-            self.data_queue.queue.appendleft(data)
+        # ======================================
+        # DASHBOARD TCP
+        # ======================================
+
+        if packet_type == "DASHBOARD_QUERY":
+
+            return {
+                "type": "DASHBOARD_RESPONSE",
+
+                "node_id": self.node_id,
+
+                "session_id": self.session_id,
+
+                "nonce": packet.get("nonce"),
+
+                "snapshot": self.snapshot(),
+
+                "statistics": self.data_sync.statistics(),
+
+                "votes": self.data_sync.get_vote_results(),
+
+                "logs": logger.get_logs(
+                    self.node_id
+                )
+            }
+
+        # ======================================
+        # DATA REPLICATION
+        # ======================================
+
+        if packet_type == "DATA_SYNC":
+
+            return self.data_replication.handle(
+                packet
+            )
+
+        # ======================================
+        # LEADER ELECTION
+        # ======================================
+
+        if packet_type == "EPOCH_PREPARE":
+
+            return self.election.handle(
+                packet
+            )
+
+        # ======================================
+        # THONG BAO VI TRI TOKEN
+        # ======================================
+
+        if packet_type == "TOKEN_POSITION":
+
+            accepted = self._observe_token(
+                packet
+            )
+
+            return {
+                "type": "POSITION_ACK",
+                "accepted": accepted
+            }
+
+        # ======================================
+        # NHAN TOKEN THAT
+        # ======================================
+
+        if packet_type == "TOKEN":
+
+            ack, should_process = accept_peer_token(
+                self.control,
+                packet
+            )
+
+            if should_process:
+
+                # Benchmark Round-trip Latency
+                self.metrics.finish_round(
+                    packet
+                )
+
+                # Thong bao vi tri Token moi
+                self._announce_token(
+                    packet
+                )
+
+                # Khong in log nhan Token lien tuc
+
+            return ack
+
+        return {
+            "type": "ERROR",
+            "message": "UNKNOWN_PACKET"
+        }
+
+    # ==========================================
+    # PHUC HOI TOKEN BI MAT
+    # ==========================================
 
     def recover_token(self):
 
         if not self._online():
             return
 
-        peers = active_nodes()
-        peers[self.node_id] = {
-            "session_id": self._session_id
-        }
+        lamport, vector = self._clocks()
 
-        old = self.control.read()
+        token = self.election.propose(
+            lamport,
+            vector
+        )
 
-        # Token van con hoat dong
-        if self._token_alive(old, peers):
+        if token is None:
             return
 
-        # Khoa SQLite de tranh nhieu Node
-        # cung tao Token moi
-        with self.control.transaction(
-            timeout=0.2
-        ) as db:
+        ack, should_process = accept_peer_token(
+            self.control,
+            token
+        )
 
-            old = self.control.load(db)
-            peers = active_nodes()
+        if should_process:
 
-            if not self._online():
-                return
-
-            peers[self.node_id] = {
-                "session_id": self._session_id
-            }
-
-            # Kiem tra lai sau khi lay duoc khoa
-            if self._token_alive(old, peers):
-                return
-
-            # Node ID nho nhat duoc uu tien
-            if self.node_id != min(peers):
-                return
-
-            value, vector = self._clocks()
-
-            if old:
-
-                value = max(
-                    value,
-                    old.get("lamport_time", 0)
-                )
-
-                vector = [
-                    max(a, b)
-                    for a, b in zip(
-                        vector,
-                        old.get("vector_clock", vector)
-                    )
-                ]
-
-            # Tao the he Token moi
-            token = self.control.save(
-                db,
-                {
-                    "type": "TOKEN",
-                    "epoch": (
-                        old["epoch"] + 1
-                        if old
-                        else 1
-                    ),
-                    "uuid": uuid.uuid4().hex,
-                    "seq": 0,
-                    "owner": self.node_id,
-                    "session": self._session_id,
-                    "phase": "IN_FLIGHT",
-                    "status": "FREE",
-                    "holder_id": self.node_id,
-                    "lamport_time": value,
-                    "vector_clock": vector
-                }
-            )
-
-        if old:
+            self._announce_token(token)
 
             self.log(
-                f"TOKEN LOST: Tao Token moi "
+                f"KHOI TAO / PHUC HOI TOKEN: "
                 f"epoch={token['epoch']} "
                 f"UUID={token['uuid'][:8]}",
                 "WARNING"
             )
 
-        else:
+    # ==========================================
+    # GUI TOKEN VA KIEM TRA ACK
+    # ==========================================
 
-            self.log(
-                f"Khoi tao Token epoch=1 "
-                f"UUID={token['uuid'][:8]}",
-                "SUCCESS"
-            )
+    def _retry_pending(self, packet):
 
-        self._packets.put(token)
+        if not packet:
+            return False
 
-    # ==============================================
-    # NHAN GOI TIN TCP
-    # ==============================================
-
-    def process_packet(self, packet):
+        state = self.control.snapshot()
 
         if (
-            self._online()
-            and isinstance(packet, dict)
-            and packet.get("type") == "TOKEN"
+            state["phase"] != "SENDING"
+            or not state["pending"]
+            or self.control.key(state["pending"])
+            != self.control.key(packet)
         ):
+            return False
 
-            self._packets.put(packet)
+        target = packet["owner"]
 
-        # Trang thai Token duoc doc tu TokenState.
-        # Khong su dung STATUS_UPDATE cu.
+        peer = self.heartbeat.active_nodes().get(
+            target
+        )
 
-    # ==============================================
-    # LUONG XU LY TOKEN
-    # ==============================================
+        if (
+            not peer
+            or peer["session_id"] != packet["session"]
+        ):
+            return False
 
-    def _worker(self):
+        # Do Handoff RTT thuc te
+        start_time = time.monotonic()
 
-        while not self._monitor_stop.is_set():
+        ack = request_packet(
+            self.node_id,
+            target,
+            packet
+        )
 
-            try:
+        elapsed = time.monotonic() - start_time
 
-                packet = self._packets.get(
-                    timeout=0.2
-                )
+        if not is_valid_ack(ack, packet):
+            return False
 
-            except queue.Empty:
+        # Luu Metrics
+        self.metrics.record_handoff(
+            packet,
+            elapsed,
+            ack.get("reason", "UNKNOWN")
+        )
+
+        # Xac nhan ban giao Token
+        if self.control.confirm_send(ack):
+
+            self._observe_token(packet)
+
+            # Khong in log gui Token thong thuong
+            return True
+
+        return False
+
+    # ==========================================
+    # CHUYEN TOKEN VA BYPASS
+    # ==========================================
+
+    def send_token(self):
+
+        if not self._online():
+            return
+
+        state = self.control.snapshot()
+
+        if state["phase"] != "HELD":
+            return
+
+        peers = self.heartbeat.active_nodes()
+
+        self._known_down.intersection_update(
+            set(range(TOTAL_NODES)) - set(peers)
+        )
+
+        for target in self._ordered():
+
+            # ==================================
+            # BYPASS NODE KHONG HOAT DONG
+            # ==================================
+
+            if target not in peers:
+
+                if target not in self._known_down:
+
+                    self.log(
+                        f"Node {target} khong "
+                        "hoat dong! BYPASS",
+                        "WARNING"
+                    )
+
+                    self._known_down.add(target)
 
                 continue
 
-            if not self._online():
+            peer = peers[target]
 
-                continue
+            snapshot = peer["snapshot"]
 
-            try:
-
-                self._receive_token(packet)
-
-            except Exception as exc:
-
-                self.log(
-                    f"Loi xu ly Token: {exc}",
-                    "ERROR"
-                )
-
-    # ==============================================
-    # KIEM TRA VA NHAN TOKEN
-    # ==============================================
-
-    def _receive_token(self, packet):
-
-        with self.control.transaction() as db:
-
-            current = self.control.load(db)
-
-            token = resolve_token_conflict(
-                self.node_id,
-                current,
-                packet
-            )
+            # ==================================
+            # KIEM TRA EPOCH VA UUID
+            # ==================================
 
             if (
-                token
-                and self._mine(token)
-                and self._online()
+                snapshot.get("epoch")
+                != state["epoch"]
+                or snapshot.get("uuid")
+                != state["uuid"]
             ):
+                continue
 
-                token = self.control.save(
-                    db,
-                    dict(token, phase="HELD")
-                )
+            self.next_node = target
 
-            else:
+            lamport, vector = self._tick()
 
-                token = None
+            packet = self.control.begin_send(
+                target,
+                peer["session_id"],
+                lamport,
+                vector
+            )
 
-        # Token cu hoac Token trung
-        if token is None:
+            if packet is None:
+                return
+
+            # Benchmark: bat dau do vong Token
+            self.metrics.start_round(packet)
+
+            # Gui Token va doi ACK
+            self._retry_pending(packet)
+
+            return
+
+        # Neu chi con mot Node hoat dong
+        self.next_node = self.node_id
+
+    # ==========================================
+    # NHAN LENH TU NGUOI DUNG
+    # ==========================================
+
+    def handle_user_input(self, msg):
+
+        if not self._online():
+            return
+
+        msg = msg.strip()
+
+        if not msg:
+            return
+
+        if len(msg.encode("utf-8")) > 4096:
 
             self.log(
-                f"Bo Token cu/trung "
-                f"epoch={packet.get('epoch')} "
-                f"seq={packet.get('seq')}",
+                "Noi dung vuot qua 4096 bytes",
                 "WARNING"
             )
 
             return
 
-        # Cap nhat dong ho
-        self._tick(token)
+        self.data_queue.put(msg)
 
-        # Chi ghi Benchmark sau khi Token hop le quay ve Node 0 (bo qua luc moi khoi tao seq=0)
-        if self.node_id == 0 and token.get("seq", 0) > 0:
+        self._tick()
 
-            self.log(
-                f"BENCHMARK_END:{time.time()}"
-            )
+        self.log(
+            f"Da them '{msg}' vao hang doi.",
+            "SUCCESS"
+        )
 
-        self.watchdog.start_timer()
-
-        try:
-
-            while (
-                self._online()
-                and not self.watchdog.expired()
-            ):
-
-                try:
-
-                    data = self.data_queue.get_nowait()
-
-                except queue.Empty:
-
-                    break
-
-                # Kiem tra quyen so huu truoc
-                # khi vao vung gang
-                with self.control.transaction() as db:
-
-                    state = self.control.load(db)
-
-                    if (
-                        not same_token(state, token)
-                        or state["phase"] != "HELD"
-                    ):
-
-                        self._requeue_front(data)
-
-                        return
-
-                    self.control.save(
-                        db,
-                        dict(
-                            state,
-                            phase="BUSY",
-                            status="BUSY"
-                        )
-                    )
-
-                # ==================================
-                # GIA LAP NODE BI TREO
-                # ==================================
-
-                if data.strip().upper() == "TREO":
-
-                    self.is_frozen = True
-
-                    self.log(
-                        "GIA LAP MAY BI TREO CUNG!",
-                        "ERROR"
-                    )
-
-                    self._heartbeat()
-
-                    return
-
-                # ==================================
-                # THUC HIEN VUNG GANG
-                # ==================================
-
-                with self.control.transaction(
-                    timeout=10
-                ) as db:
-
-                    state = self.control.load(db)
-
-                    if (
-                        not same_token(state, token)
-                        or state["phase"] != "BUSY"
-                    ):
-
-                        self._requeue_front(data)
-
-                        return
-
-                    if not self._online():
-
-                        self._requeue_front(data)
-
-                        return
-
-                    # Khoa chung trong luc thuc hien
-                    # tac vu, tranh phuc hoi Token
-                    # khi Node van dang ghi du lieu.
-                    try:
-
-                        self._execute(data)
-
-                    except Exception as exc:
-
-                        self.log(
-                            f"Loi ung dung: {exc}",
-                            "ERROR"
-                        )
-
-                    self.control.save(
-                        db,
-                        dict(
-                            state,
-                            phase="HELD",
-                            status="FREE"
-                        )
-                    )
-
-            # Watchdog khong cat ngang tac vu
-            if self.watchdog.expired():
-
-                self.log(
-                    "WATCHDOG: Het luot giu Token, "
-                    "chuyen tiep sau tac vu hien tai.",
-                    "WARNING"
-                )
-
-        finally:
-
-            self.watchdog.stop_timer()
-
-        if self._online():
-
-            self.send_token(token)
-
-    # ==============================================
-    # CAC UNG DUNG
-    # ==============================================
+    # ==========================================
+    # THUC HIEN 5 UNG DUNG
+    # ==========================================
 
     def _execute(self, data):
 
-        parts = data.strip().split(
-            maxsplit=1
-        )
+        state = self.control.snapshot()
+
+        token = state["token"]
+
+        # Kiem tra quyen truy cap vung gang
+        if (
+            not self._online()
+            or state["phase"] != "BUSY"
+            or token is None
+            or token.get("owner") != self.node_id
+            or token.get("session") != self.session_id
+        ):
+
+            raise RuntimeError(
+                "Node khong co quyen truy cap vung gang"
+            )
+
+        parts = data.strip().split(maxsplit=1)
 
         command = (
             parts[0].upper()
@@ -908,14 +901,21 @@ class Node:
             else ""
         )
 
-        # VOTE
+        changed = False
+
+        # ======================================
+        # UNG DUNG 1: VOTE
+        # ======================================
+
         if command == "VOTE":
 
             if argument.upper() in ("A", "B"):
 
-                vote(
+                changed = vote(
                     self.node_id,
-                    argument.upper()
+                    argument.upper(),
+                    self.data_sync,
+                    token
                 )
 
             else:
@@ -925,17 +925,33 @@ class Node:
                     "WARNING"
                 )
 
-        # PRINT
+        # ======================================
+        # UNG DUNG 2: PRINT
+        # ======================================
+
         elif command == "PRINT":
+
+            if argument.upper() not in ("", "VOTE"):
+
+                self.log(
+                    "Cu phap: PRINT hoac PRINT VOTE",
+                    "WARNING"
+                )
+
+                return
 
             print_document(
                 self.node_id,
                 "VOTE"
                 if argument.upper() == "VOTE"
-                else "DATA"
+                else "DATA",
+                self.data_sync
             )
 
-        # GAME
+        # ======================================
+        # UNG DUNG 3: GAME
+        # ======================================
+
         elif command == "GAME":
 
             play_game(
@@ -943,15 +959,22 @@ class Node:
                 data
             )
 
-        # BLOCKCHAIN
+        # ======================================
+        # UNG DUNG 4: BLOCKCHAIN
+        # ======================================
+
         elif command == "BLOCK":
 
             if argument:
 
                 add_block(
                     self.node_id,
-                    argument
+                    argument,
+                    self.data_sync,
+                    token
                 )
+
+                changed = True
 
             else:
 
@@ -960,188 +983,694 @@ class Node:
                     "WARNING"
                 )
 
-        # FILE
+        # ======================================
+        # UNG DUNG 5: FILE
+        # ======================================
+
         else:
 
             write_shared_file(
                 self.node_id,
-                data
+                data,
+                self.data_sync,
+                token
             )
 
-    # ==============================================
-    # TRUYEN TOKEN VA BYPASS
-    # ==============================================
+            changed = True
 
-    def send_token(self, token):
+        # ======================================
+        # DONG BO DU LIEU SAU KHI GHI
+        # ======================================
 
-        if (
-            self._monitor_stop.wait(TOKEN_SPEED)
-            or not self._online()
-        ):
+        if changed:
+
+            self.data_replication.sync_once()
+
+        # Data Views se tu dong cap nhat cac
+        # file rieng trong luong doc lap.
+        #
+        # Khong can goi data_views.refresh()
+        # truc tiep trong vung gang.
+
+    # ==========================================
+    # LUONG XU LY TOKEN
+    # ==========================================
+
+    def _worker(self):
+
+        while not self._monitor_stop.wait(0.05):
+
+            try:
+
+                self._work_once()
+
+            except Exception as exc:
+
+                self.log(
+                    f"Loi xu ly Token: {exc}",
+                    "ERROR"
+                )
+
+                self._monitor_stop.wait(0.5)
+
+    def _work_once(self):
+
+        if not self._online():
+            return
+
+        self._sync_epoch()
+
+        state = self.control.snapshot()
+
+        # ======================================
+        # DANG BAN GIAO TOKEN
+        # ======================================
+
+        if state["phase"] == "SENDING":
+
+            self._retry_pending(
+                state["pending"]
+            )
+
+            self._monitor_stop.wait(0.5)
 
             return
 
-        peers = active_nodes()
+        # ======================================
+        # CHUA CO TOKEN
+        # ======================================
 
-        peers[self.node_id] = {
-            "session_id": self._session_id
-        }
+        if state["phase"] != "HELD":
 
-        self._known_down.intersection_update(
-            set(range(TOTAL_NODES)) - set(peers)
-        )
+            self.watchdog.stop_timer()
 
-        benchmark_started = False
-        bypassed = False
+            self._last_handled = None
 
-        # Duyet theo thu tu cua vong logic
-        for target in self._ordered():
+            return
 
-            if not self._online():
-                return
+        token = state["token"]
 
-            # Bo qua Node OFFLINE va FROZEN
-            if target not in peers:
+        token_key = self.control.key(token)
 
-                if target not in self._known_down:
+        # ======================================
+        # BAT DAU LUOT GIU TOKEN
+        # ======================================
 
-                    self.log(
-                        f"Node {target} khong hoat dong! "
-                        "Kich hoat Bypass...",
-                        "WARNING"
-                    )
+        if token_key != self._last_handled:
 
-                    self._known_down.add(target)
+            self._last_handled = token_key
 
-                    bypassed = True
+            self._tick(token)
 
-                continue
+            self.watchdog.start_timer()
 
-            value, vector = self._tick()
+        # ======================================
+        # XU LY HANG DOI
+        # ======================================
 
-            # Dang ky lan ban giao Token
-            with self.control.transaction() as db:
+        if not self.watchdog.expired():
 
-                current = self.control.load(db)
+            try:
 
-                if (
-                    not same_token(current, token)
-                    or current["phase"] != "HELD"
-                    or not self._online()
-                ):
+                data = self.data_queue.get_nowait()
+
+            except queue.Empty:
+
+                data = None
+
+            if data is not None:
+
+                # Vao vung gang
+                if not self.control.enter_critical():
+
+                    self.data_queue.put(data)
 
                     return
 
-                pending = self.control.save(
-                    db,
-                    dict(
-                        current,
-                        seq=current["seq"] + 1,
-                        owner=target,
-                        holder_id=target,
-                        session=peers[target]["session_id"],
-                        phase="IN_FLIGHT",
-                        status="FREE",
-                        lamport_time=value,
-                        vector_clock=vector
-                    )
-                )
+                token = self.control.snapshot()["token"]
 
-            # Ghi Benchmark
-            if (
-                self.node_id == 0
-                and not benchmark_started
-            ):
+                # ==============================
+                # GIA LAP NODE BI TREO CUNG
+                # ==============================
 
-                self.log(
-                    f"BENCHMARK_START:{time.time()}"
-                )
+                if data.upper() == "TREO":
 
-                benchmark_started = True
-
-            # Neu chi con mot Node hoat dong,
-            # cho Token quay lai chinh Node do.
-            if target == self.node_id:
-
-                self._packets.put(pending)
-
-                return
-
-            # Gui Token qua TCP Socket
-            if send_packet(
-                self.node_id,
-                target,
-                pending
-            ):
-
-                if bypassed:
+                    self.is_frozen = True
 
                     self.log(
-                        f"Bypass: da chuyen Token sang "
-                        f"Node {target} (cho xac nhan).",
-                        "SUCCESS"
+                        "GIA LAP MAY BI TREO CUNG!",
+                        "ERROR"
                     )
+
+                    if self.ui is not None:
+
+                        self.ui.update_status(
+                            "MAY DANG BI TREO...",
+                            False
+                        )
+
+                    self._monitor_stop.set()
+
+                    return
+
+                # ==============================
+                # MUTUAL EXCLUSION METRICS
+                # ==============================
+
+                operation_id = uuid.uuid4().hex
+
+                test_id = os.getenv(
+                    "TOKEN_RING_TEST_ID",
+                    ""
+                )
+
+                success = False
+
+                try:
+
+                    # Ghi thoi diem vao vung gang
+                    self.metrics.record(
+                        "CS_ENTER",
+
+                        test_id=test_id,
+
+                        operation_id=operation_id,
+
+                        epoch=token["epoch"],
+
+                        token_uuid=token["uuid"],
+
+                        seq=token["seq"],
+
+                        monotonic_ns=time.monotonic_ns()
+                    )
+
+                    # Thuc hien ung dung
+                    self._execute(data)
+
+                    success = True
+
+                except Exception as exc:
+
+                    self.log(
+                        f"Loi ung dung: {exc}",
+                        "ERROR"
+                    )
+
+                finally:
+
+                    try:
+
+                        # Ghi thoi diem roi vung gang
+                        self.metrics.record(
+                            "CS_EXIT",
+
+                            test_id=test_id,
+
+                            operation_id=operation_id,
+
+                            epoch=token["epoch"],
+
+                            token_uuid=token["uuid"],
+
+                            seq=token["seq"],
+
+                            success=success,
+
+                            monotonic_ns=time.monotonic_ns()
+                        )
+
+                    finally:
+
+                        self.control.leave_critical()
 
                 return
 
-            # Gui that bai, thu Node tiep theo
+        else:
+
+            # Watchdog het thoi gian giu Token
             self.log(
-                f"Gui Token toi Node {target} that bai! "
-                "Thu Bypass...",
+                "WATCHDOG: Het luot giu Token",
                 "WARNING"
             )
 
-            bypassed = True
+        # ======================================
+        # CHO TRUOC KHI CHUYEN TOKEN
+        # ======================================
 
-            # Chi lay lai Token neu Node nhan
-            # chua xac nhan ban giao.
-            with self.control.transaction() as db:
+        if self._monitor_stop.wait(TOKEN_SPEED):
+            return
 
-                current = self.control.load(db)
+        self._sync_epoch()
 
-                if (
-                    not same_token(current, pending)
-                    or current["phase"] != "IN_FLIGHT"
-                ):
+        self.send_token()
 
-                    return
+        self.watchdog.stop_timer()
 
-                token = self.control.save(
-                    db,
-                    dict(
-                        current,
-                        owner=self.node_id,
-                        holder_id=self.node_id,
-                        session=self._session_id,
-                        phase="HELD"
-                    )
+        self._last_handled = None
+
+    # ==========================================
+    # CAP NHAT GIAO DIEN NODE
+    # ==========================================
+
+    def _update_display(self):
+
+        # Node bi treo
+        if self.is_frozen:
+
+            if self.ui is not None:
+
+                self.ui.update_status(
+                    "MAY DANG BI TREO...",
+                    False
                 )
 
+            return
 
-# ==================================================
-# CHAY CHUONG TRINH
-# ==================================================
+        peers = self.heartbeat.active_nodes()
+
+        # ======================================
+        # CAP NHAT VI TRI TOKEN TU HEARTBEAT
+        # ======================================
+
+        for i, peer in peers.items():
+
+            snapshot = peer["snapshot"]
+
+            token = snapshot.get("token")
+
+            if (
+                snapshot.get("phase") in ("HELD", "BUSY")
+                and isinstance(token, dict)
+                and token.get("owner") == i
+                and token.get("session")
+                == peer["session_id"]
+            ):
+
+                self._observe_token(token)
+
+        state = self.control.snapshot()
+
+        # ======================================
+        # LAY VI TRI TOKEN MOI NHAT
+        # ======================================
+
+        with self._position_lock:
+
+            position = (
+                dict(self._token_position)
+                if self._token_position is not None
+                else None
+            )
+
+        # Bo thong tin Token thuoc Epoch cu
+        if position is not None:
+
+            if (
+                position["epoch"] != state["epoch"]
+                or position["uuid"] != state["uuid"]
+            ):
+
+                position = None
+
+        # ======================================
+        # NODE DANG XU LY VUNG GANG
+        # ======================================
+
+        if state["phase"] == "BUSY":
+
+            text = (
+                "DANG XU LY VUNG GANG "
+                "(DANG GIU TOKEN)"
+            )
+
+            holding = True
+
+        # ======================================
+        # NODE DANG GIU TOKEN
+        # ======================================
+
+        elif state["phase"] == "HELD":
+
+            text = (
+                "SAN SANG GHI "
+                "(DANG GIU TOKEN)"
+            )
+
+            holding = True
+
+        # ======================================
+        # NODE DANG CHUYEN TOKEN
+        # ======================================
+
+        elif state["phase"] == "SENDING":
+
+            pending = state.get("pending") or {}
+
+            target = pending.get("owner", "?")
+
+            text = (
+                f"DANG CHUYEN TOKEN "
+                f"TOI NODE {target}"
+            )
+
+            holding = False
+
+        # ======================================
+        # NODE DANG DOI TOKEN
+        # ======================================
+
+        elif position is not None:
+
+            owner = position["owner"]
+
+            peer = peers.get(owner)
+
+            age = (
+                time.monotonic()
+                - position["updated_at"]
+            )
+
+            # Vi tri Token moi nhat
+            if (
+                owner != self.node_id
+                and peer is not None
+                and peer["session_id"] == position["session"]
+                and age <= POSITION_TIMEOUT
+            ):
+
+                text = (
+                    f"DANG DOI TOKEN "
+                    f"(Token o Node {owner})"
+                )
+
+            # Node giu Token khong phan hoi
+            elif (
+                owner != self.node_id
+                and peer is None
+            ):
+
+                text = (
+                    f"DANG DOI TOKEN "
+                    f"(Node {owner} khong phan hoi)"
+                )
+
+            else:
+
+                text = (
+                    f"DANG DOI TOKEN "
+                    f"(Gan nhat: Node {owner})"
+                )
+
+            holding = False
+
+        # ======================================
+        # CHUA XAC DINH DUOC VI TRI TOKEN
+        # ======================================
+
+        else:
+
+            text = (
+                "DANG DOI TOKEN "
+                "(CHUA XAC DINH VI TRI)"
+            )
+
+            holding = False
+
+        # ======================================
+        # CAP NHAT TERMINAL UI
+        # ======================================
+
+        if self.ui is not None:
+
+            lamport, vector = self._clocks()
+
+            self.ui.update_status(
+                text,
+                holding
+            )
+
+            self.ui.update_tech_info(
+                lamport,
+                state["uuid"] or "?",
+                vector
+            )
+
+        # ======================================
+        # PHAT HIEN NODE JOIN LAI
+        # ======================================
+
+        sessions = {
+            i: peer["session_id"]
+            for i, peer in peers.items()
+            if i != self.node_id
+        }
+
+        if self._last_peers is not None:
+
+            for i, session in sessions.items():
+
+                if self._last_peers.get(i) != session:
+
+                    self.log(
+                        f"Node {i} JOIN lai!",
+                        "SUCCESS"
+                    )
+
+        self._last_peers = sessions
+
+    # ==========================================
+    # LUONG CAP NHAT GIAO DIEN
+    # ==========================================
+
+    def _display_loop(self):
+
+        while not self._monitor_stop.wait(
+            DISPLAY_INTERVAL
+        ):
+
+            try:
+
+                self._update_display()
+
+            except Exception as exc:
+
+                self.log(
+                    f"Loi cap nhat giao dien: {exc}",
+                    "ERROR"
+                )
+
+                self._monitor_stop.wait(0.5)
+
+    # ==========================================
+    # KHOI DONG TCP SERVER
+    # ==========================================
+
+    def _run_server(self):
+
+        try:
+
+            start_server(
+                self.node_id,
+
+                self.process_packet,
+
+                lambda: (
+                    self.is_frozen
+                    or self._monitor_stop.is_set()
+                ),
+
+                self._server_ready
+            )
+
+        except OSError as exc:
+
+            self.log(
+                f"Loi TCP Server: {exc}",
+                "ERROR"
+            )
+
+        finally:
+
+            self._monitor_stop.set()
+
+    # ==========================================
+    # CHE DO HEADLESS
+    # DUNG CHO STRESS TEST
+    # ==========================================
+
+    def _run_headless(self):
+
+        def read_input():
+
+            for line in sys.stdin:
+
+                self.handle_user_input(
+                    line.strip()
+                )
+
+        threading.Thread(
+            target=read_input,
+            daemon=True
+        ).start()
+
+        while (
+            not self._monitor_stop.is_set()
+            or self.is_frozen
+        ):
+
+            state = self.control.snapshot()
+
+            peers = sorted(
+                self.heartbeat.active_nodes()
+            )
+
+            phase = (
+                "FROZEN"
+                if self.is_frozen
+                else state["phase"]
+            )
+
+            print(
+                f"{MODE.upper()} | "
+                f"Node {self.node_id} | "
+                f"Epoch: {state['epoch']} | "
+                f"Phase: {phase} | "
+                f"Online: {peers} | "
+                f"Next: {self.next_node}",
+                flush=True
+            )
+
+            time.sleep(1)
+
+    # ==========================================
+    # KHOI DONG NODE
+    # ==========================================
+
+    def start(self):
+
+        # ======================================
+        # TCP SERVER
+        # ======================================
+
+        threading.Thread(
+            target=self._run_server,
+            daemon=True
+        ).start()
+
+        if not self._server_ready.wait(3):
+
+            self._monitor_stop.set()
+
+            raise RuntimeError(
+                "Khong khoi dong duoc TCP Server"
+            )
+
+        self._tick()
+
+        self.log(
+            f"Node {self.node_id} da khoi dong "
+            f"o che do {MODE.upper()}",
+            "SUCCESS"
+        )
+
+        # ======================================
+        # HEARTBEAT
+        # ======================================
+
+        threading.Thread(
+            target=self.heartbeat.run,
+            args=(self._monitor_stop,),
+            daemon=True
+        ).start()
+
+        # ======================================
+        # DATA REPLICATION
+        # ======================================
+
+        threading.Thread(
+            target=self.data_replication.run,
+            args=(self._monitor_stop,),
+            daemon=True
+        ).start()
+
+        # ======================================
+        # DATA VIEWS - TU DONG XUAT FILE RIENG
+        # ======================================
+
+        threading.Thread(
+            target=self.data_views.run,
+            args=(self._monitor_stop,),
+            daemon=True
+        ).start()
+
+        # ======================================
+        # TOKEN WORKER
+        # TOKEN LOST
+        # DISPLAY
+        # ======================================
+
+        for target in (
+            self._worker,
+            self.token_lost_detector.run,
+            self._display_loop
+        ):
+
+            threading.Thread(
+                target=target,
+                daemon=True
+            ).start()
+
+        # ======================================
+        # KHOI DONG GIAO DIEN
+        # ======================================
+
+        try:
+
+            if self.headless:
+
+                self._run_headless()
+
+            else:
+
+                self.ui.run()
+
+        finally:
+
+            self._monitor_stop.set()
+
+
+# ==============================================
+# MAIN
+# ==============================================
 
 if __name__ == "__main__":
 
-    if len(sys.argv) != 2:
+    parser = argparse.ArgumentParser()
 
-        sys.exit(
-            "Cach dung: python main.py <node_id>"
-        )
+    parser.add_argument(
+        "node_id",
+        type=int
+    )
+
+    parser.add_argument(
+        "--headless",
+        action="store_true"
+    )
+
+    args = parser.parse_args()
 
     try:
 
         Node(
-            int(sys.argv[1])
+            args.node_id,
+            args.headless
         ).start()
 
-    except (
-        ValueError,
-        RuntimeError,
-        KeyboardInterrupt
-    ) as exc:
+    except KeyboardInterrupt:
 
-        if str(exc):
+        pass
 
-            print(exc)
+    except (ValueError, RuntimeError) as exc:
+
+        print(exc)

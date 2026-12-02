@@ -6,42 +6,131 @@ import json
 import threading
 import time
 
-from config import HOSTS, PORTS, SOCKET_TIMEOUT, TOTAL_NODES
+from config import (
+    HOSTS,
+    PORTS,
+    SOCKET_TIMEOUT,
+    TOTAL_NODES,
+    BIND_HOST
+)
+
 from utils.logger import log
 
 
-def send_packet(node_id, to_node_id, packet):
+MAX_PACKET_SIZE = 4 * 1024 * 1024
 
-    client = None
+
+# ==========================================
+# DOC GOI TIN JSON
+# ==========================================
+
+def read_packet(conn):
+
+    chunks = bytearray()
+
+    while True:
+
+        data = conn.recv(4096)
+
+        if not data:
+            break
+
+        chunks.extend(data)
+
+        if len(chunks) > MAX_PACKET_SIZE:
+            raise ValueError("Goi tin qua lon")
+
+    if not chunks:
+        return None
+
+    packet = json.loads(
+        chunks.decode("utf-8")
+    )
+
+    if not isinstance(packet, dict):
+        raise ValueError("Goi tin khong hop le")
+
+    return packet
+
+
+# ==========================================
+# GUI GOI TIN JSON
+# ==========================================
+
+def write_packet(conn, packet):
+
+    data = json.dumps(
+        packet,
+        ensure_ascii=False
+    ).encode("utf-8")
+
+    if len(data) > MAX_PACKET_SIZE:
+        raise ValueError("Goi tin qua lon")
+
+    conn.sendall(data)
+
+    conn.shutdown(socket.SHUT_WR)
+
+
+# ==========================================
+# GUI GOI TIN THONG THUONG
+# ==========================================
+
+def send_packet(node_id, to_node_id, packet):
 
     try:
 
-        client = socket.socket(
-            socket.AF_INET,
-            socket.SOCK_STREAM
-        )
+        with socket.create_connection(
+            (
+                HOSTS[to_node_id],
+                PORTS[to_node_id]
+            ),
+            timeout=SOCKET_TIMEOUT
+        ) as client:
 
-        client.settimeout(SOCKET_TIMEOUT)
-
-        client.connect(
-            (HOSTS[to_node_id], PORTS[to_node_id])
-        )
-
-        data = json.dumps(packet).encode("utf-8")
-
-        client.sendall(data)
-        client.shutdown(socket.SHUT_WR)
+            write_packet(client, packet)
 
         return True
 
-    except Exception:
+    except (OSError, ValueError, TypeError):
+
         return False
 
-    finally:
 
-        if client:
-            client.close()
+# ==========================================
+# GUI YEU CAU VA NHAN PHAN HOI
+# ==========================================
 
+def request_packet(node_id, to_node_id, packet):
+
+    try:
+
+        with socket.create_connection(
+            (
+                HOSTS[to_node_id],
+                PORTS[to_node_id]
+            ),
+            timeout=SOCKET_TIMEOUT
+        ) as client:
+
+            request = dict(packet)
+
+            request["_rpc"] = True
+
+            write_packet(client, request)
+
+            response = read_packet(client)
+
+            return response
+
+    except (OSError, ValueError, TypeError):
+
+        return None
+
+
+# ==========================================
+# BROADCAST TRANG THAI
+# ==========================================
 
 def broadcast_status(
     sender_id,
@@ -57,72 +146,75 @@ def broadcast_status(
         "timestamp": time.time()
     }
 
-    def _send(target_id):
-
-        try:
-            send_packet(
-                sender_id,
-                target_id,
-                packet
-            )
-
-        except Exception:
-            pass
-
     for i in range(TOTAL_NODES):
 
         if i == sender_id:
             continue
 
         threading.Thread(
-            target=_send,
-            args=(i,),
+            target=send_packet,
+            args=(sender_id, i, packet),
             daemon=True
         ).start()
 
 
-def handle_connection(conn, addr, callback, node_id):
+# ==========================================
+# XU LY KET NOI
+# ==========================================
 
-    try:
+def handle_connection(
+    conn,
+    addr,
+    callback,
+    node_id
+):
 
-        conn.settimeout(SOCKET_TIMEOUT)
+    with conn:
 
-        chunks = []
+        try:
 
-        while True:
+            conn.settimeout(SOCKET_TIMEOUT)
 
-            data = conn.recv(4096)
+            packet = read_packet(conn)
 
-            if not data:
-                break
+            if packet is None:
+                return
 
-            chunks.append(data)
-
-        if chunks:
-
-            packet_data = b"".join(chunks)
-
-            packet = json.loads(
-                packet_data.decode("utf-8")
+            # Kiem tra goi tin co can phan hoi
+            need_response = packet.pop(
+                "_rpc", False
             )
 
-            threading.Thread(
-                target=callback,
-                args=(packet,),
-                daemon=True
-            ).start()
+            # Xu ly goi tin
+            response = callback(packet)
 
-    except Exception as e:
+            # Tra ket qua cho Node gui
+            if need_response:
 
-        log(
-            node_id,
-            f"Loi nhan goi tin tu {addr}: {e}",
-            "ERROR"
-        )
+                if not isinstance(response, dict):
 
-    finally:
-        conn.close()
+                    response = {
+                        "type": "ERROR",
+                        "message": "No response"
+                    }
 
+                write_packet(
+                    conn,
+                    response
+                )
+
+        except Exception as e:
+
+            log(
+                node_id,
+                f"Loi nhan goi tin tu {addr}: {e}",
+                "ERROR"
+            )
+
+
+# ==========================================
+# KHOI DONG TCP SERVER
+# ==========================================
 
 def start_server(
     node_id,
@@ -131,46 +223,53 @@ def start_server(
     ready_event=None
 ):
 
-    server = socket.socket(
+    with socket.socket(
         socket.AF_INET,
         socket.SOCK_STREAM
-    )
+    ) as server:
 
-    server.setsockopt(
-        socket.SOL_SOCKET,
-        socket.SO_REUSEADDR,
-        1
-    )
-
-    try:
-
-        server.bind(
-            ("0.0.0.0", PORTS[node_id])
+        server.setsockopt(
+            socket.SOL_SOCKET,
+            socket.SO_REUSEADDR,
+            1
         )
 
-        server.listen(50)
-        server.settimeout(1.0)
+        try:
 
-        # Server da san sang
-        if ready_event is not None:
-            ready_event.set()
+            server.bind(
+                (BIND_HOST, PORTS[node_id])
+            )
 
-        log(
-            node_id,
-            f"Dang lang nghe tai port {PORTS[node_id]}...",
-            "SUCCESS"
-        )
+            server.listen(50)
 
-        while True:
+            server.settimeout(0.5)
 
-            if is_frozen_fn and is_frozen_fn():
-                break
+            if ready_event is not None:
 
-            try:
+                ready_event.set()
 
-                conn, addr = server.accept()
+            log(
+                node_id,
+                f"Dang lang nghe tai "
+                f"{BIND_HOST}:{PORTS[node_id]}",
+                "SUCCESS"
+            )
+
+            while True:
 
                 if is_frozen_fn and is_frozen_fn():
+                    break
+
+                try:
+
+                    conn, addr = server.accept()
+
+                except socket.timeout:
+
+                    continue
+
+                if is_frozen_fn and is_frozen_fn():
+
                     conn.close()
                     break
 
@@ -185,21 +284,8 @@ def start_server(
                     daemon=True
                 ).start()
 
-            except socket.timeout:
-                continue
+        finally:
 
-            except Exception as e:
+            if ready_event is not None:
 
-                log(
-                    node_id,
-                    f"Loi server: {e}",
-                    "ERROR"
-                )
-
-    finally:
-
-        # Server da dung
-        if ready_event is not None:
-            ready_event.clear()
-
-        server.close()
+                ready_event.clear()

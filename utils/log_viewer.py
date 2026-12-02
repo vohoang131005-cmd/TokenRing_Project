@@ -1,1223 +1,1527 @@
 
 # utils/log_viewer.py
-# Dashboard giam sat he thong Token Ring
 
-import os
 import sys
-import json
 import time
-import ctypes
+import uuid
 import shutil
-import math
+import asyncio
+import argparse
 
+from pathlib import Path
 from datetime import datetime
+from concurrent.futures import ThreadPoolExecutor
+
+from prompt_toolkit.application import Application
+from prompt_toolkit.layout import Layout, HSplit, Window
+from prompt_toolkit.layout.controls import FormattedTextControl
+from prompt_toolkit.widgets import TextArea
+from prompt_toolkit.key_binding import KeyBindings
+from prompt_toolkit.document import Document
 
 
-# ==================================================
+# ==========================================
 # CAU HINH
-# ==================================================
+# ==========================================
 
-HEARTBEAT_TIMEOUT = 5.0
-THOI_GIAN_CAP_NHAT = 0.5
-SO_DONG_SU_KIEN = 10
+ROOT_DIR = Path(__file__).resolve().parent.parent
 
-CHIEU_RONG = 100
-CHIEU_CAO = 30
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
 
-KICH_THUOC_CU = None
-
-
-# ==================================================
-# DUONG DAN
-# ==================================================
-
-THU_MUC_GOC = os.path.dirname(
-    os.path.dirname(os.path.abspath(__file__))
-)
-
-THU_MUC_LOG = os.path.join(
-    THU_MUC_GOC, "logs"
-)
-
-THU_MUC_SHARED = os.path.join(
-    THU_MUC_GOC, "shared_data"
-)
-
-if THU_MUC_GOC not in sys.path:
-    sys.path.insert(0, THU_MUC_GOC)
-
-from config import TOTAL_NODES
-from fault_tolerance.token_state import sync_dashboard
-
-SO_NODE = TOTAL_NODES
+from config import TOTAL_NODES, MODE
+from core.socket_handler import request_packet
 
 
-# ==================================================
-# DU LIEU TOAN CUC
-# ==================================================
+REFRESH_INTERVAL = 0.15
 
-SU_KIEN = []
+ONLINE_POLL_INTERVAL = 0.15
 
-SO_DONG_LOG_DA_DOC = {}
+OFFLINE_POLL_INTERVAL = 1.0
 
-NOI_DUNG_CU = []
+SNAPSHOT_TIMEOUT = 3.0
 
-ANSI_HO_TRO = False
-
-# Luu Heartbeat hop le gan nhat cua moi Node
-HEARTBEAT_CACHE = {}
+LOG_COUNT = 3
 
 
-# ==================================================
-# LAY KICH THUOC TERMINAL
-# ==================================================
+# ==========================================
+# TRUY VAN NODE QUA TCP
+# ==========================================
 
-def lay_kich_thuoc_terminal():
+def query_node(node_id):
 
-    kich_thuoc = shutil.get_terminal_size(
-        fallback=(100, 30)
-    )
-
-    rong = max(
-        20,
-        kich_thuoc.columns - 1
-    )
-
-    cao = max(
-        10,
-        kich_thuoc.lines
-    )
-
-    return rong, cao
-
-
-# ==================================================
-# BAT CHE DO ANSI TREN WINDOWS
-# ==================================================
-
-def bat_che_do_ansi():
-
-    global ANSI_HO_TRO
-
-    if os.name != "nt":
-
-        ANSI_HO_TRO = True
-        return
+    nonce = uuid.uuid4().hex
 
     try:
 
-        kernel32 = ctypes.windll.kernel32
+        response = request_packet(
+            -1,
+            node_id,
+            {
+                "type": "DASHBOARD_QUERY",
+                "nonce": nonce
+            }
+        )
 
-        stdout_handle = kernel32.GetStdHandle(-11)
+        if not isinstance(response, dict):
+            return None
 
-        mode = ctypes.c_uint()
+        if (
+            response.get("type")
+            != "DASHBOARD_RESPONSE"
 
-        if kernel32.GetConsoleMode(
-            stdout_handle,
-            ctypes.byref(mode)
-        ):
+            or response.get("node_id")
+            != node_id
 
-            ANSI_HO_TRO = bool(
-                kernel32.SetConsoleMode(
-                    stdout_handle,
-                    mode.value | 0x0004
-                )
+            or response.get("nonce")
+            != nonce
+
+            or not isinstance(
+                response.get("snapshot"),
+                dict
             )
+        ):
+            return None
+
+        return response
 
     except Exception:
 
-        ANSI_HO_TRO = False
+        return None
 
 
-# ==================================================
-# TAO THU MUC
-# ==================================================
+# ==========================================
+# TRUY VAN MOT LAN
+# ==========================================
 
-def tao_thu_muc():
+def collect_nodes():
 
-    os.makedirs(
-        THU_MUC_LOG,
-        exist_ok=True
-    )
+    with ThreadPoolExecutor(
+        max_workers=TOTAL_NODES
+    ) as executor:
 
-    os.makedirs(
-        THU_MUC_SHARED,
-        exist_ok=True
-    )
-
-
-# ==================================================
-# DOC FILE JSON AN TOAN
-# ==================================================
-
-def doc_json(duong_dan):
-
-    try:
-
-        with open(
-            duong_dan,
-            "r",
-            encoding="utf-8",
-            errors="replace"
-        ) as tep:
-
-            data = json.load(tep)
-
-            if isinstance(data, dict):
-                return data
-
-            return {}
-
-    except (
-        OSError,
-        json.JSONDecodeError,
-        UnicodeDecodeError,
-        TypeError
-    ):
-
-        return {}
-
-
-# ==================================================
-# KIEM TRA HEARTBEAT HOP LE
-# ==================================================
-
-def heartbeat_hop_le(data, node_id):
-
-    if not isinstance(data, dict):
-        return False
-
-    if data.get("schema_version") != 2:
-        return False
-
-    if data.get("node_id") != node_id:
-        return False
-
-    if data.get("state") not in (
-        "ONLINE",
-        "OFFLINE",
-        "FROZEN",
-        "STARTING"
-    ):
-        return False
-
-    try:
-
-        updated_at = float(
-            data["updated_at"]
+        results = list(
+            executor.map(
+                query_node,
+                range(TOTAL_NODES)
+            )
         )
 
-        if not math.isfinite(updated_at):
-            return False
-
-    except (
-        KeyError,
-        ValueError,
-        TypeError,
-        OverflowError
-    ):
-
-        return False
-
-    return True
+    return dict(enumerate(results))
 
 
-# ==================================================
-# DOC HEARTBEAT CUA NODE
-# ==================================================
+# ==========================================
+# DANH SACH NODE ONLINE
+# ==========================================
 
-def doc_heartbeat(node_id):
+def get_online_nodes(nodes):
 
-    duong_dan = os.path.join(
-        THU_MUC_SHARED,
-        f"heartbeat_node_{node_id}.json"
-    )
+    return [
 
-    data = {}
+        i for i, response in nodes.items()
 
-    # Thu doc lai neu file dang duoc cap nhat
-    for _ in range(3):
+        if response is not None
 
-        data = doc_json(duong_dan)
+        and response["snapshot"].get("state")
+        == "ONLINE"
+    ]
 
-        if heartbeat_hop_le(data, node_id):
-            break
 
-        time.sleep(0.02)
+# ==========================================
+# KIEM TRA VI TRI TOKEN
+# ==========================================
 
-    # Neu doc duoc Heartbeat hop le
-    if heartbeat_hop_le(data, node_id):
+class TokenView:
 
-        HEARTBEAT_CACHE[node_id] = data
+    def __init__(self):
 
-    else:
+        self.epoch = 0
 
-        # Su dung Heartbeat hop le gan nhat
-        # neu file dang duoc ghi
-        data = HEARTBEAT_CACHE.get(
-            node_id,
-            {}
+        self.token_uuid = None
+
+        self.last_seq = -1
+
+        self.last_owner = None
+
+        self.last_kind = None
+
+
+    def update(self, nodes):
+
+        online = get_online_nodes(nodes)
+
+        if not online:
+
+            return "KHONG CO NODE SAN SANG"
+
+        # ==================================
+        # XAC DINH EPOCH MOI NHAT
+        # ==================================
+
+        epochs = []
+
+        for i in online:
+
+            snapshot = nodes[i]["snapshot"]
+
+            epoch = snapshot.get("epoch")
+
+            token_uuid = snapshot.get("uuid")
+
+            if (
+                type(epoch) is int
+
+                and epoch > 0
+
+                and isinstance(token_uuid, str)
+
+                and token_uuid
+            ):
+
+                epochs.append(
+                    (epoch, token_uuid)
+                )
+
+        if not epochs:
+
+            return "DANG DOI THONG TIN TOKEN"
+
+        highest_epoch = max(
+            epoch for epoch, _ in epochs
         )
 
-    # Chua co Heartbeat hop le
-    if not heartbeat_hop_le(data, node_id):
+        if highest_epoch < self.epoch:
 
-        return {
-            "node_id": node_id,
-            "state": "OFFLINE"
+            return self.last_position()
+
+        uuids = {
+
+            token_uuid
+
+            for epoch, token_uuid in epochs
+
+            if epoch == highest_epoch
         }
 
-    # Node da chu dong bao dung
-    if data.get("state") == "OFFLINE":
+        if len(uuids) != 1:
 
-        return {
-            "node_id": node_id,
-            "state": "OFFLINE"
-        }
+            return "DANG DONG BO EPOCH / UUID"
 
-    # Lay thoi gian sau khi doc file
-    now = time.time()
+        token_uuid = next(iter(uuids))
 
-    updated_at = float(
-        data["updated_at"]
-    )
+        # ==================================
+        # RESET KHI CO TOKEN THUOC EPOCH MOI
+        # ==================================
 
-    age = now - updated_at
+        if highest_epoch > self.epoch:
 
-    # Qua 5 giay khong co Heartbeat moi
-    if age > HEARTBEAT_TIMEOUT:
+            self.epoch = highest_epoch
 
-        return {
-            "node_id": node_id,
-            "state": "OFFLINE"
-        }
+            self.token_uuid = token_uuid
 
-    # Timestamp bat thuong
-    if age < -1.0:
+            self.last_seq = -1
 
-        return {
-            "node_id": node_id,
-            "state": "OFFLINE"
-        }
+            self.last_owner = None
 
-    # Khong sua du lieu cache truc tiep
-    result = dict(data)
+            self.last_kind = None
 
-    result["heartbeat_age"] = max(
-        0.0,
-        age
-    )
+        elif token_uuid != self.token_uuid:
 
-    return result
+            return "UUID CHUA DONG NHAT"
 
+        # ==================================
+        # THU THAP TOKEN VA PENDING
+        # ==================================
 
-# ==================================================
-# DOC LAMPORT VA VECTOR CLOCK
-# ==================================================
+        candidates = []
 
-def doc_clock(node_id, snapshots=None):
+        for i in online:
 
-    if snapshots is not None:
+            response = nodes[i]
 
-        data = snapshots.get(
-            node_id,
-            {}
-        )
+            snapshot = response["snapshot"]
 
-    else:
+            if (
+                snapshot.get("epoch") != self.epoch
 
-        data = doc_heartbeat(node_id)
+                or snapshot.get("uuid")
+                != self.token_uuid
+            ):
 
-    # Khong hien thi Clock cu cua Node da dung
-    if data.get("state") != "ONLINE":
-
-        return None, None
-
-    lamport = data.get(
-        "lamport_clock"
-    )
-
-    vector = data.get(
-        "vector_clock"
-    )
-
-    return lamport, vector
-
-
-# ==================================================
-# DOC LOG MOI
-# ==================================================
-
-def doc_log_moi():
-
-    for node_id in range(SO_NODE):
-
-        duong_dan = os.path.join(
-            THU_MUC_LOG,
-            f"node_{node_id}.log"
-        )
-
-        try:
-
-            with open(
-                duong_dan,
-                "r",
-                encoding="utf-8",
-                errors="replace"
-            ) as tep:
-
-                cac_dong = tep.readlines()
-
-        except OSError:
-
-            continue
-
-        da_doc = SO_DONG_LOG_DA_DOC.get(
-            node_id,
-            0
-        )
-
-        # Xu ly khi file log bi ghi lai
-        if len(cac_dong) < da_doc:
-
-            da_doc = 0
-
-        dong_moi = cac_dong[da_doc:]
-
-        SO_DONG_LOG_DA_DOC[node_id] = len(
-            cac_dong
-        )
-
-        for dong in dong_moi:
-
-            dong = dong.strip()
-
-            if not dong:
                 continue
 
-            # An Benchmark tren Dashboard
-            # Khong xoa Benchmark khoi file log
-            if "BENCHMARK_START:" in dong:
+            phase = snapshot.get("phase")
+
+            # Node dang giu Token
+            if phase in ("HELD", "BUSY"):
+
+                packet = snapshot.get("token")
+
+                kind = "HELD"
+
+                if not isinstance(packet, dict):
+                    continue
+
+                if (
+                    packet.get("owner") != i
+
+                    or packet.get("session")
+                    != response.get("session_id")
+                ):
+
+                    continue
+
+            # Node dang chuyen Token
+            elif phase == "SENDING":
+
+                packet = snapshot.get("pending")
+
+                kind = "SENDING"
+
+                if not isinstance(packet, dict):
+                    continue
+
+            else:
+
                 continue
 
-            if "BENCHMARK_END:" in dong:
+            seq = packet.get("seq")
+
+            owner = packet.get("owner")
+
+            if (
+                packet.get("epoch") != self.epoch
+
+                or packet.get("uuid")
+                != self.token_uuid
+
+                or type(seq) is not int
+
+                or seq < 0
+
+                or type(owner) is not int
+
+                or not 0 <= owner < TOTAL_NODES
+            ):
+
                 continue
 
-            SU_KIEN.append(dong)
+            candidates.append({
 
-    # Sap xep log theo thoi gian
-    now = datetime.now()
+                "seq": seq,
 
-    seconds = (
-        now.hour * 3600
-        + now.minute * 60
-        + now.second
-    )
+                "owner": owner,
 
-    def event_key(line):
+                "source": i,
 
-        try:
+                "kind": kind
+            })
 
-            h, m, sec = map(
-                int,
-                line[1:9].split(":")
-            )
+        if not candidates:
 
-            log_seconds = (
-                h * 3600
-                + m * 60
-                + sec
-            )
+            return self.last_position()
 
-            return -(
-                (seconds - log_seconds) % 86400
-            )
+        # ==================================
+        # CHI CHON SEQUENCE MOI NHAT
+        # ==================================
 
-        except (
-            ValueError,
-            IndexError
+        newest_seq = max(
+
+            item["seq"]
+
+            for item in candidates
+        )
+
+        # Khong cho thong tin cu
+        # ghi de vi tri moi
+        if newest_seq < self.last_seq:
+
+            return self.last_position()
+
+        newest = [
+
+            item
+
+            for item in candidates
+
+            if item["seq"] == newest_seq
+        ]
+
+        owners = {
+
+            item["owner"]
+
+            for item in newest
+        }
+
+        if len(owners) != 1:
+
+            return "VI TRI TOKEN CHUA DONG NHAT"
+
+        owner = next(iter(owners))
+
+        if (
+            newest_seq == self.last_seq
+
+            and self.last_owner is not None
+
+            and owner != self.last_owner
         ):
 
-            return -86400
+            return "VI TRI TOKEN CHUA DONG NHAT"
 
-    SU_KIEN.sort(
-        key=event_key
-    )
+        # Uu tien Node da nhan Token
+        # hon Node dang gui Token
+        selected = max(
 
-    # Chi giu 200 su kien gan nhat
-    if len(SU_KIEN) > 200:
+            newest,
 
-        del SU_KIEN[:-200]
-
-
-# ==================================================
-# CAT CHUOI THEO CHIEU RONG
-# ==================================================
-
-def cat_chuoi(chuoi, do_dai):
-
-    chuoi = str(chuoi)
-
-    if do_dai <= 0:
-        return ""
-
-    if len(chuoi) > do_dai:
-
-        if do_dai <= 3:
-
-            return chuoi[:do_dai]
-
-        return chuoi[:do_dai - 3] + "..."
-
-    return chuoi
-
-
-# ==================================================
-# TAO DUONG KE
-# ==================================================
-
-def tao_duong_ke():
-
-    return (
-        "+"
-        + "-" * (CHIEU_RONG - 2)
-        + "+"
-    )
-
-
-# ==================================================
-# TAO DONG BANG
-# ==================================================
-
-def dong_bang(noi_dung):
-
-    rong = max(
-        1,
-        CHIEU_RONG - 4
-    )
-
-    noi_dung = cat_chuoi(
-        noi_dung,
-        rong
-    )
-
-    return (
-        "| "
-        + noi_dung.ljust(rong)
-        + " |"
-    )
-
-
-# ==================================================
-# TAO BANG CLOCK
-# ==================================================
-
-def tao_bang_clock(snapshots):
-
-    cac_dong = []
-
-    # Terminal qua hep thi hien thi rut gon
-    if CHIEU_RONG < 35:
-
-        cac_dong.append(
-            tao_duong_ke()
+            key=lambda item: (
+                item["kind"] == "HELD"
+            )
         )
 
-        for node_id in range(SO_NODE):
+        kind = selected["kind"]
 
-            lamport, vector = doc_clock(
-                node_id,
-                snapshots
+        # Khong quay lai SENDING neu
+        # cung Sequence da duoc xac nhan
+        if (
+            newest_seq == self.last_seq
+
+            and self.last_kind == "HELD"
+
+            and kind == "SENDING"
+        ):
+
+            return self.last_position()
+
+        self.last_seq = newest_seq
+
+        self.last_owner = owner
+
+        self.last_kind = kind
+
+        if kind == "HELD":
+
+            return (
+
+                f"TOKEN QUAN SAT: NODE {owner}"
+
+                f" | Epoch: {self.epoch}"
+
+                f" | Seq: {newest_seq}"
             )
-
-            lamport_text = (
-                str(lamport)
-                if lamport is not None
-                else "-"
-            )
-
-            cac_dong.append(
-                dong_bang(
-                    f"Node {node_id}: L={lamport_text}"
-                )
-            )
-
-        cac_dong.append(
-            tao_duong_ke()
-        )
-
-        return cac_dong
-
-    rong_node = 4
-
-    rong_lamport = min(
-        14,
-        max(
-            8,
-            CHIEU_RONG // 5
-        )
-    )
-
-    rong_vector = max(
-        1,
-        CHIEU_RONG
-        - rong_node
-        - rong_lamport
-        - 10
-    )
-
-    duong_ke = (
-        "+"
-        + "-" * (rong_node + 2)
-        + "+"
-        + "-" * (rong_lamport + 2)
-        + "+"
-        + "-" * (rong_vector + 2)
-        + "+"
-    )
-
-    cac_dong.append(
-        duong_ke
-    )
-
-    # Tieu de bang
-    dong_tieu_de = (
-        "| "
-        + "Node".ljust(rong_node)
-        + " | "
-        + cat_chuoi(
-            "Lamport Clock",
-            rong_lamport
-        ).ljust(rong_lamport)
-        + " | "
-        + cat_chuoi(
-            "Vector Clock",
-            rong_vector
-        ).ljust(rong_vector)
-        + " |"
-    )
-
-    cac_dong.append(
-        dong_tieu_de
-    )
-
-    cac_dong.append(
-        duong_ke
-    )
-
-    # Du lieu cua tung Node
-    for node_id in range(SO_NODE):
-
-        data = snapshots[node_id]
-
-        state = data.get("state")
-
-        lamport, vector = doc_clock(
-            node_id,
-            snapshots
-        )
-
-        if state == "OFFLINE":
-
-            lamport_text = "-"
-            vector_text = "NODE KHONG HOAT DONG"
-
-        elif state == "FROZEN":
-
-            lamport_text = "-"
-            vector_text = "NODE DANG BI TREO"
-
-        elif state == "STARTING":
-
-            lamport_text = "-"
-            vector_text = "DANG KHOI DONG"
-
-        else:
-
-            lamport_text = (
-                str(lamport)
-                if lamport is not None
-                else "-"
-            )
-
-            vector_text = (
-                str(vector)
-                if vector is not None
-                else "-"
-            )
-
-        dong = (
-            "| "
-            + str(node_id).ljust(rong_node)
-            + " | "
-            + cat_chuoi(
-                lamport_text,
-                rong_lamport
-            ).ljust(rong_lamport)
-            + " | "
-            + cat_chuoi(
-                vector_text,
-                rong_vector
-            ).ljust(rong_vector)
-            + " |"
-        )
-
-        cac_dong.append(dong)
-
-    cac_dong.append(
-        duong_ke
-    )
-
-    return cac_dong
-
-
-# ==================================================
-# TAO TRANG THAI CUA NODE
-# ==================================================
-
-def tao_trang_thai_node(node_id, data):
-
-    state = data.get("state")
-
-    phase = data.get("phase")
-
-    # Node da tat hoac chua bat
-    if state == "OFFLINE":
 
         return (
-            f"Node {node_id}: "
-            "KHONG HOAT DONG (OFFLINE)"
+
+            f"TOKEN DANG CHUYEN: "
+
+            f"{selected['source']} -> {owner}"
+
+            f" | Seq: {newest_seq}"
         )
 
-    # Node dang bi treo
-    if state == "FROZEN":
+
+    # ======================================
+    # VI TRI GAN NHAT NEU CHUA CO DU LIEU MOI
+    # ======================================
+
+    def last_position(self):
+
+        if self.last_owner is None:
+
+            return "DANG DOI THONG TIN TOKEN"
+
+        if self.last_kind == "SENDING":
+
+            return (
+
+                f"GAN NHAT: CHUYEN TOI NODE "
+
+                f"{self.last_owner}"
+
+                f" | Seq: {self.last_seq}"
+
+                " | CHUA XAC NHAN"
+            )
 
         return (
-            f"Node {node_id}: "
-            "BI TREO (FROZEN)"
+
+            f"TOKEN GAN NHAT: NODE "
+
+            f"{self.last_owner}"
+
+            f" | Seq: {self.last_seq}"
+
+            " | DANG CAP NHAT"
         )
 
-    # Node dang khoi dong
-    if state == "STARTING":
 
-        return (
-            f"Node {node_id}: "
-            "DANG KHOI DONG / CHUA SAN SANG"
-        )
+# ==========================================
+# TRANG THAI NODE
+# ==========================================
 
-    # Node dang xu ly vung gang
+def node_status(response):
+
+    if response is None:
+
+        return "KHONG PHAN HOI"
+
+    snapshot = response["snapshot"]
+
+    state = snapshot.get("state")
+
+    phase = snapshot.get("phase")
+
+    if state != "ONLINE":
+
+        return str(state)
+
     if phase == "BUSY":
 
-        trang_thai = (
-            f">>> Node {node_id}: "
-            "DANG XU LY VUNG GANG <<<"
-        )
+        return "DANG XU LY VUNG GANG"
 
-    # Node dang giu Token
-    elif phase == "HOLDING":
+    if phase == "HELD":
 
-        trang_thai = (
-            f">>> Node {node_id}: "
-            "DANG GIU TOKEN <<<"
-        )
+        return "DANG GIU TOKEN"
 
-    # Token dang duoc ban giao den Node nay
-    elif phase == "SENDING":
+    if phase == "SENDING":
 
-        trang_thai = (
-            f"Node {node_id}: "
-            "TOKEN DANG CHUYEN TOI (CHUA XAC NHAN)"
-        )
+        pending = snapshot.get("pending") or {}
 
-    # Node dang cho Token
-    elif phase == "WAITING":
+        target = pending.get("owner", "?")
 
-        trang_thai = (
-            f"Node {node_id}: "
-            "DANG DOI TOKEN"
-        )
+        return f"DANG CHUYEN TOKEN TOI {target}"
 
-    # Chua xac dinh duoc Token
-    else:
+    return "DANG DOI TOKEN"
 
-        trang_thai = (
-            f"Node {node_id}: "
-            "CHUA XAC DINH TOKEN / DANG PHUC HOI"
-        )
 
-    # Node ke tiep
-    next_node = data.get(
-        "next_node",
-        "-"
+# ==========================================
+# DINH DANG GIAO DIEN
+# ==========================================
+
+def get_width():
+
+    size = shutil.get_terminal_size(
+        fallback=(120, 40)
     )
 
-    # So yeu cau dang cho xu ly
-    queue_size = data.get(
-        "queue_size",
-        0
+    return max(
+        20,
+        size.columns - 3
     )
 
-    # Tuoi cua Heartbeat
-    heartbeat_age = data.get(
-        "heartbeat_age",
-        0.0
+
+def truncate(text, width):
+
+    text = str(text)
+
+    if width <= 0:
+        return ""
+
+    if len(text) > width:
+
+        if width <= 3:
+            return text[:width]
+
+        return text[:width - 3] + "..."
+
+    return text
+
+
+def border(width):
+
+    return "+" + "-" * (width - 2) + "+"
+
+
+def table_row(text, width):
+
+    text = truncate(
+        text,
+        width - 4
     )
 
-    trang_thai += (
-        f" | Next: {next_node}"
-        f" | Queue: {queue_size}"
-        f" | HB: {heartbeat_age:.1f}s"
+    return (
+
+        "| "
+
+        + text.ljust(width - 4)
+
+        + " |"
     )
 
-    return trang_thai
+
+def center(text, width):
+
+    return truncate(
+        text,
+        width
+    ).center(width)
 
 
-# ==================================================
+def add_section(lines, title, width):
+
+    lines.append("")
+
+    lines.append(
+        center(title, width)
+    )
+
+    lines.append(
+        border(width)
+    )
+
+
+# ==========================================
+# LOC LOG KHONG CAN THIET
+# ==========================================
+
+def useful_log(message):
+
+    message = str(message).lower()
+
+    hidden = (
+
+        "nhan token epoch=",
+
+        "da gui token toi node",
+
+        "benchmark_start:",
+
+        "benchmark_end:"
+    )
+
+    return not any(
+
+        keyword in message
+
+        for keyword in hidden
+    )
+
+
+# ==========================================
 # TAO NOI DUNG DASHBOARD
-# ==================================================
+# ==========================================
 
-def tao_dashboard():
+def build_dashboard(
+    nodes,
+    token_view,
+    log_count=LOG_COUNT
+):
 
-    doc_log_moi()
+    width = get_width()
 
-    # Doc Heartbeat cua tat ca Node
-    snapshots = {
-        i: doc_heartbeat(i)
-        for i in range(SO_NODE)
-    }
+    lines = []
 
-    # ==============================================
-    # DONG BO TRANG THAI TOKEN TU SQLITE
-    # ==============================================
-    # Tat ca Node su dung cung mot nguon
-    # trang thai Token.
-    #
-    # Khong hien thi Node da tat hoac bi treo
-    # la Node dang giu Token.
-    # ==============================================
+    online = get_online_nodes(nodes)
 
-    snapshots = sync_dashboard(snapshots)
+    unavailable = [
 
-    # ==============================================
-    # THONG KE TRANG THAI NODE
-    # ==============================================
+        i
 
-    online_count = sum(
-        data.get("state") == "ONLINE"
-        for data in snapshots.values()
-    )
+        for i in range(TOTAL_NODES)
 
-    offline_count = sum(
-        data.get("state") == "OFFLINE"
-        for data in snapshots.values()
-    )
+        if i not in online
+    ]
 
-    frozen_count = sum(
-        data.get("state") == "FROZEN"
-        for data in snapshots.values()
-    )
-
-    starting_count = sum(
-        data.get("state") == "STARTING"
-        for data in snapshots.values()
-    )
-
-    cac_dong = []
-
-    # ==============================================
+    # ======================================
     # TIEU DE
-    # ==============================================
+    # ======================================
 
-    cac_dong.append(
-        "=" * CHIEU_RONG
-    )
+    lines.append("=" * width)
 
-    cac_dong.append(
-        cat_chuoi(
+    lines.append(
+
+        center(
+
             "DASHBOARD GIAM SAT HE THONG TOKEN RING",
-            CHIEU_RONG
-        ).center(CHIEU_RONG)
+
+            width
+        )
     )
 
-    cac_dong.append(
-        (
-            "Thoi gian: "
-            + datetime.now().strftime("%H:%M:%S")
-        ).center(CHIEU_RONG)
+    lines.append(
+
+        center(
+
+            f"Mode: {MODE.upper()} | "
+
+            f"Thoi gian: "
+
+            f"{datetime.now().strftime('%H:%M:%S')}",
+
+            width
+        )
     )
 
-    thong_ke = (
-        f"Online: {online_count}/{SO_NODE}"
-        f" | Offline: {offline_count}"
-        f" | Frozen: {frozen_count}"
-        f" | Starting: {starting_count}"
+    lines.append(
+
+        center(
+
+            f"Online: {len(online)}/{TOTAL_NODES}"
+
+            f" | Khong san sang: "
+
+            f"{len(unavailable)}",
+
+            width
+        )
     )
 
-    cac_dong.append(
-        cat_chuoi(
-            thong_ke,
-            CHIEU_RONG
-        ).center(CHIEU_RONG)
+    # ======================================
+    # HIEN THI TOKEN THEO SEQUENCE
+    # ======================================
+
+    token_info = token_view.update(nodes)
+
+    lines.append(
+        center(token_info, width)
     )
 
-    # ==============================================
-    # THONG TIN TOKEN TOAN HE THONG
-    # ==============================================
+    # ======================================
+    # VONG TOKEN
+    # ======================================
 
-    token_holders = [
-        node_id
-        for node_id, data in snapshots.items()
-        if data.get("state") == "ONLINE"
-        and data.get("phase") in (
-            "HOLDING",
-            "BUSY"
-        )
-    ]
+    if online:
 
-    token_receivers = [
-        node_id
-        for node_id, data in snapshots.items()
-        if data.get("state") == "ONLINE"
-        and data.get("phase") == "SENDING"
-    ]
+        ring = " -> ".join(
 
-    if len(token_holders) == 1:
+            str(i)
 
-        token_info = (
-            f"TOKEN HIEN TAI: NODE {token_holders[0]}"
+            for i in online + [online[0]]
         )
 
-    elif len(token_holders) > 1:
+        ring_text = f"ONLINE RING: {ring}"
 
-        token_info = (
-            "CANH BAO: TRANG THAI TOKEN XUNG DOT"
-        )
+        candidate_text = (
 
-    elif len(token_receivers) == 1:
+            f"RECOVERY CANDIDATE: "
 
-        token_info = (
-            "TOKEN DANG CHUYEN TOI NODE "
-            f"{token_receivers[0]} (CHUA XAC NHAN)"
-        )
-
-    elif online_count == 0:
-
-        token_info = (
-            "KHONG CO NODE SAN SANG"
+            f"NODE {min(online)}"
         )
 
     else:
 
-        token_info = (
-            "CHUA XAC DINH TOKEN / DANG PHUC HOI"
-        )
+        ring_text = "ONLINE RING: EMPTY"
 
-    cac_dong.append(
-        cat_chuoi(
-            token_info,
-            CHIEU_RONG
-        ).center(CHIEU_RONG)
+        candidate_text = "RECOVERY CANDIDATE: -"
+
+    lines.append(
+        center(ring_text, width)
     )
 
-    cac_dong.append(
-        "=" * CHIEU_RONG
+    lines.append(
+        center(candidate_text, width)
     )
 
-    cac_dong.append("")
+    lines.append("=" * width)
 
-    # ==============================================
+    # ======================================
     # TRANG THAI CAC NODE
-    # ==============================================
+    # ======================================
 
-    cac_dong.append(
-        "TRANG THAI CAC NODE".center(
-            CHIEU_RONG
-        )
+    add_section(
+
+        lines,
+
+        "TRANG THAI CAC NODE",
+
+        width
     )
 
-    cac_dong.append(
-        tao_duong_ke()
-    )
+    for i in range(TOTAL_NODES):
 
-    for node_id in range(SO_NODE):
+        response = nodes[i]
 
-        data = snapshots[node_id]
+        status = node_status(response)
 
-        trang_thai = tao_trang_thai_node(
-            node_id,
-            data
-        )
+        if response is None:
 
-        cac_dong.append(
-            dong_bang(trang_thai)
-        )
+            text = f"Node {i}: {status}"
 
-    cac_dong.append(
-        tao_duong_ke()
-    )
+        else:
 
-    cac_dong.append("")
+            snapshot = response["snapshot"]
 
-    # ==============================================
-    # BANG LAMPORT VA VECTOR CLOCK
-    # ==============================================
+            packet = (
 
-    cac_dong.append(
-        "THONG TIN CLOCK CUA CAC NODE".center(
-            CHIEU_RONG
-        )
-    )
+                snapshot.get("token")
 
-    cac_dong.extend(
-        tao_bang_clock(snapshots)
-    )
+                or snapshot.get("pending")
 
-    cac_dong.append("")
-
-    # ==============================================
-    # SU KIEN CAC NODE
-    # ==============================================
-
-    cac_dong.append(
-        "SU KIEN GAN DAY (LOG LICH SU)".center(
-            CHIEU_RONG
-        )
-    )
-
-    cac_dong.append(
-        tao_duong_ke()
-    )
-
-    # Tinh so dong log theo chieu cao Terminal
-    so_dong_co_dinh = len(cac_dong) + 2
-
-    so_dong_log = max(
-        1,
-        min(
-            SO_DONG_SU_KIEN,
-            CHIEU_CAO - so_dong_co_dinh
-        )
-    )
-
-    if SU_KIEN:
-
-        for su_kien in SU_KIEN[-so_dong_log:]:
-
-            cac_dong.append(
-                dong_bang(su_kien)
+                or {}
             )
 
-    else:
+            seq = packet.get("seq", "-")
 
-        cac_dong.append(
-            dong_bang(
-                "Chua co su kien moi"
+            # Danh dau Snapshot cu
+            if (
+
+                snapshot.get("phase")
+                in ("HELD", "BUSY", "SENDING")
+
+                and (
+
+                    snapshot.get("epoch")
+                    != token_view.epoch
+
+                    or snapshot.get("uuid")
+                    != token_view.token_uuid
+
+                    or (
+
+                        type(seq) is int
+
+                        and seq < token_view.last_seq
+                    )
+                )
+            ):
+
+                status = "SNAPSHOT CU / DANG CAP NHAT"
+
+            text = (
+
+                f"Node {i}: {status}"
+
+                f" | Epoch: "
+
+                f"{snapshot.get('epoch', '-')}"
+
+                f" | Seq: {seq}"
+
+                f" | Next: "
+
+                f"{snapshot.get('next_node', '-')}"
+
+                f" | Queue: "
+
+                f"{snapshot.get('queue_size', 0)}"
+            )
+
+        lines.append(
+            table_row(text, width)
+        )
+
+    lines.append(
+        border(width)
+    )
+
+    # ======================================
+    # LAMPORT VA VECTOR CLOCK
+    # ======================================
+
+    add_section(
+
+        lines,
+
+        "THONG TIN CLOCK CUA CAC NODE",
+
+        width
+    )
+
+    lines.append(
+
+        table_row(
+
+            f"{'Node':<8}"
+
+            f"{'Lamport Clock':<20}"
+
+            "Vector Clock",
+
+            width
+        )
+    )
+
+    lines.append(
+        border(width)
+    )
+
+    for i in range(TOTAL_NODES):
+
+        response = nodes[i]
+
+        if i not in online:
+
+            text = (
+
+                f"{i:<8}"
+
+                f"{'-':<20}"
+
+                "NODE KHONG SAN SANG"
+            )
+
+        else:
+
+            snapshot = response["snapshot"]
+
+            lamport = snapshot.get(
+                "lamport_clock",
+                "-"
+            )
+
+            vector = snapshot.get(
+                "vector_clock",
+                []
+            )
+
+            text = (
+
+                f"{i:<8}"
+
+                f"{str(lamport):<20}"
+
+                f"{vector}"
+            )
+
+        lines.append(
+            table_row(text, width)
+        )
+
+    lines.append(
+        border(width)
+    )
+
+    # ======================================
+    # THONG KE DU LIEU DONG BO
+    # ======================================
+
+    add_section(
+
+        lines,
+
+        "THONG KE DU LIEU DONG BO",
+
+        width
+    )
+
+    for i in range(TOTAL_NODES):
+
+        response = nodes[i]
+
+        if i not in online:
+
+            text = (
+
+                f"Node {i}: KHONG CO DU LIEU MOI"
+            )
+
+        else:
+
+            stats = response.get(
+                "statistics", {}
+            )
+
+            votes = response.get(
+                "votes", {}
+            )
+
+            text = (
+
+                f"Node {i}"
+
+                f" | Events: {stats.get('total', 0)}"
+
+                f" | FILE: {stats.get('file', 0)}"
+
+                f" | VOTE: {stats.get('vote', 0)}"
+
+                f" | BLOCK: {stats.get('block', 0)}"
+
+                f" | A: {votes.get('A', 0)}"
+
+                f" | B: {votes.get('B', 0)}"
+            )
+
+        lines.append(
+            table_row(text, width)
+        )
+
+    lines.append(
+        border(width)
+    )
+
+    # ======================================
+    # SU KIEN GAN DAY
+    # ======================================
+
+    add_section(
+
+        lines,
+
+        "SU KIEN GAN DAY",
+
+        width
+    )
+
+    has_logs = False
+
+    if log_count > 0:
+
+        for i in range(TOTAL_NODES):
+
+            response = nodes[i]
+
+            logs = []
+
+            if response is not None:
+
+                logs = [
+
+                    message
+
+                    for message in response.get(
+                        "logs", []
+                    )
+
+                    if useful_log(message)
+                ]
+
+            recent = logs[-log_count:]
+
+            for message in recent:
+
+                has_logs = True
+
+                lines.append(
+
+                    table_row(
+                        message,
+                        width
+                    )
+                )
+
+            # Giu so dong co dinh de
+            # tranh nhay vi tri cuon
+            for _ in range(
+                log_count - len(recent)
+            ):
+
+                lines.append(
+                    table_row("", width)
+                )
+
+    if not has_logs:
+
+        lines.append(
+
+            table_row(
+
+                "Chua co su kien moi",
+
+                width
             )
         )
 
-    cac_dong.append(
-        tao_duong_ke()
+    lines.append(
+        border(width)
     )
 
-    cac_dong.append(
-        "Nhan Ctrl+C de thoat".center(
-            CHIEU_RONG
-        )
-    )
-
-    # Gioi han chieu cao Terminal
-    if len(cac_dong) > CHIEU_CAO - 1:
-
-        cac_dong = cac_dong[:CHIEU_CAO - 1]
-
-    return cac_dong
+    return "\n".join(lines)
 
 
-# ==================================================
-# XOA MAN HINH VA VE LAI
-# ==================================================
+# ==========================================
+# DASHBOARD UI
+# ==========================================
 
-def ve_toan_bo(cac_dong):
+class DashboardUI:
 
-    sys.stdout.write("\033[2J")
-    sys.stdout.write("\033[H")
-
-    for vi_tri, dong in enumerate(
-        cac_dong,
-        start=1
+    def __init__(
+        self,
+        interval=REFRESH_INTERVAL,
+        log_count=LOG_COUNT
     ):
 
-        sys.stdout.write(
-            f"\033[{vi_tri};1H"
+        self.interval = interval
+
+        self.log_count = log_count
+
+        self.paused = False
+
+        self.last_update = "-"
+
+        self.token_view = TokenView()
+
+        # Cache doc lap cua moi Node
+        self.responses = {
+
+            i: None
+
+            for i in range(TOTAL_NODES)
+        }
+
+        self.received_at = {
+
+            i: 0.0
+
+            for i in range(TOTAL_NODES)
+        }
+
+        # ==================================
+        # VUNG NOI DUNG
+        # ==================================
+
+        self.viewer = TextArea(
+
+            text="DANG KET NOI CAC NODE...",
+
+            read_only=True,
+
+            focusable=True,
+
+            focus_on_click=True,
+
+            scrollbar=True,
+
+            wrap_lines=False
         )
 
-        sys.stdout.write(
-            "\033[2K"
+        # ==================================
+        # THANH DIEU KHIEN
+        # ==================================
+
+        self.toolbar = Window(
+
+            height=1,
+
+            content=FormattedTextControl(
+                self.get_toolbar
+            ),
+
+            style="reverse"
         )
 
-        sys.stdout.write(dong)
+        self.kb = KeyBindings()
 
-    sys.stdout.flush()
+        self.setup_keys()
+
+        root = HSplit([
+
+            self.viewer,
+
+            self.toolbar
+        ])
+
+        self.app = Application(
+
+            layout=Layout(
+
+                root,
+
+                focused_element=self.viewer
+            ),
+
+            key_bindings=self.kb,
+
+            full_screen=True,
+
+            mouse_support=True
+        )
 
 
-# ==================================================
-# CHI CAP NHAT CAC DONG THAY DOI
-# ==================================================
+    # ======================================
+    # THANH DIEU KHIEN
+    # ======================================
 
-def cap_nhat_dong(cac_dong_moi):
+    def get_toolbar(self):
 
-    global NOI_DUNG_CU
+        state = (
 
-    so_dong_cu = len(
-        NOI_DUNG_CU
-    )
+            "PAUSED"
 
-    so_dong_moi = len(
-        cac_dong_moi
-    )
+            if self.paused
 
-    so_dong = max(
-        so_dong_cu,
-        so_dong_moi
-    )
+            else "LIVE"
+        )
 
-    for i in range(so_dong):
+        return (
 
-        if i < so_dong_cu:
+            f" [{state}] "
 
-            dong_cu = NOI_DUNG_CU[i]
+            f"| Cap nhat: {self.last_update} "
 
-        else:
+            "| F2: Tam dung/Tiep tuc "
 
-            dong_cu = ""
+            "| PgUp/PgDn: Cuon "
 
-        if i < so_dong_moi:
+            "| Ctrl+C: Thoat "
+        )
 
-            dong_moi = cac_dong_moi[i]
 
-        else:
+    # ======================================
+    # PHIM TAT
+    # ======================================
 
-            dong_moi = ""
+    def setup_keys(self):
 
-        if dong_cu != dong_moi:
+        @self.kb.add("f2")
+        def toggle_pause(event):
 
-            sys.stdout.write(
-                f"\033[{i + 1};1H"
+            self.paused = not self.paused
+
+            event.app.invalidate()
+
+        @self.kb.add("c-home")
+        def scroll_top(event):
+
+            self.viewer.buffer.cursor_position = 0
+
+            event.app.invalidate()
+
+        @self.kb.add("c-end")
+        def scroll_bottom(event):
+
+            self.viewer.buffer.cursor_position = len(
+                self.viewer.buffer.text
             )
 
-            sys.stdout.write(
-                "\033[2K"
+            event.app.invalidate()
+
+        @self.kb.add("c-c")
+        def exit_dashboard(event):
+
+            event.app.exit()
+
+        @self.kb.add("q")
+        def quit_dashboard(event):
+
+            event.app.exit()
+
+
+    # ======================================
+    # CAP NHAT NOI DUNG
+    # GIU VI TRI CUON
+    # ======================================
+
+    def update_content(self, content):
+
+        buffer = self.viewer.buffer
+
+        old_document = buffer.document
+
+        if old_document.text == content:
+
+            return
+
+        old_row = (
+            old_document.cursor_position_row
+        )
+
+        old_col = (
+            old_document.cursor_position_col
+        )
+
+        old_scroll = (
+            self.viewer.window.vertical_scroll
+        )
+
+        new_document = Document(content)
+
+        row = min(
+
+            old_row,
+
+            len(new_document.lines) - 1
+        )
+
+        col = min(
+
+            old_col,
+
+            len(new_document.lines[row])
+        )
+
+        position = (
+
+            new_document.translate_row_col_to_index(
+
+                row,
+
+                col
+            )
+        )
+
+        buffer.set_document(
+
+            Document(
+
+                content,
+
+                cursor_position=position
+            ),
+
+            bypass_readonly=True
+        )
+
+        self.viewer.window.vertical_scroll = min(
+
+            old_scroll,
+
+            max(
+                0,
+                len(new_document.lines) - 1
+            )
+        )
+
+        self.app.invalidate()
+
+
+    # ======================================
+    # TRUY VAN DOC LAP TUNG NODE
+    # ======================================
+
+    async def poll_node(self, node_id):
+
+        while True:
+
+            try:
+
+                response = await asyncio.to_thread(
+
+                    query_node,
+
+                    node_id
+                )
+
+                self.responses[node_id] = response
+
+                self.received_at[node_id] = (
+                    time.monotonic()
+                )
+
+                if (
+
+                    response is not None
+
+                    and response["snapshot"].get(
+                        "state"
+                    ) == "ONLINE"
+                ):
+
+                    interval = ONLINE_POLL_INTERVAL
+
+                else:
+
+                    interval = OFFLINE_POLL_INTERVAL
+
+            except asyncio.CancelledError:
+
+                raise
+
+            except Exception:
+
+                self.responses[node_id] = None
+
+                interval = OFFLINE_POLL_INTERVAL
+
+            await asyncio.sleep(interval)
+
+
+    # ======================================
+    # LAY SNAPSHOT MOI
+    # ======================================
+
+    def get_cached_nodes(self):
+
+        now = time.monotonic()
+
+        nodes = {}
+
+        for i in range(TOTAL_NODES):
+
+            response = self.responses[i]
+
+            age = now - self.received_at[i]
+
+            if (
+
+                response is None
+
+                or age > SNAPSHOT_TIMEOUT
+            ):
+
+                nodes[i] = None
+
+            else:
+
+                nodes[i] = response
+
+        return nodes
+
+
+    # ======================================
+    # CAP NHAT GIAO DIEN DOC LAP
+    # ======================================
+
+    async def refresh_loop(self):
+
+        while True:
+
+            if not self.paused:
+
+                try:
+
+                    nodes = self.get_cached_nodes()
+
+                    content = build_dashboard(
+
+                        nodes,
+
+                        self.token_view,
+
+                        self.log_count
+                    )
+
+                    self.last_update = (
+
+                        datetime.now().strftime(
+                            "%H:%M:%S"
+                        )
+                    )
+
+                    self.update_content(content)
+
+                    self.app.invalidate()
+
+                except asyncio.CancelledError:
+
+                    raise
+
+                except Exception as exc:
+
+                    self.last_update = (
+                        f"ERROR: {exc}"
+                    )
+
+                    self.app.invalidate()
+
+            await asyncio.sleep(
+                self.interval
             )
 
-            sys.stdout.write(
-                dong_moi
+
+    # ======================================
+    # KHOI DONG CAC LUONG DOC LAP
+    # ======================================
+
+    def start_tasks(self):
+
+        for node_id in range(TOTAL_NODES):
+
+            self.app.create_background_task(
+
+                self.poll_node(node_id)
             )
 
-    sys.stdout.flush()
+        self.app.create_background_task(
 
-    NOI_DUNG_CU = cac_dong_moi[:]
+            self.refresh_loop()
+        )
 
 
-# ==================================================
-# HAM MAIN
-# ==================================================
+    # ======================================
+    # CHAY DASHBOARD
+    # ======================================
+
+    def run(self):
+
+        self.app.run(
+
+            pre_run=self.start_tasks
+        )
+
+
+# ==========================================
+# MAIN
+# ==========================================
 
 def main():
 
-    global NOI_DUNG_CU
-    global KICH_THUOC_CU
-    global CHIEU_RONG
-    global CHIEU_CAO
+    parser = argparse.ArgumentParser()
 
-    tao_thu_muc()
+    parser.add_argument(
 
-    bat_che_do_ansi()
+        "--once",
 
-    if not ANSI_HO_TRO:
+        action="store_true"
+    )
 
-        print(
-            "Khong bat duoc ANSI tren terminal nay."
+    parser.add_argument(
+
+        "--interval",
+
+        type=float,
+
+        default=REFRESH_INTERVAL
+    )
+
+    parser.add_argument(
+
+        "--logs",
+
+        type=int,
+
+        default=LOG_COUNT
+    )
+
+    args = parser.parse_args()
+
+    if args.interval <= 0:
+
+        parser.error(
+
+            "--interval phai lon hon 0"
         )
 
+    if args.logs < 0:
+
+        parser.error(
+
+            "--logs khong duoc am"
+        )
+
+    # ======================================
+    # HIEN THI MOT LAN
+    # ======================================
+
+    if args.once:
+
+        nodes = collect_nodes()
+
         print(
-            "Hay chay bang Windows Terminal hoac PowerShell."
+
+            build_dashboard(
+
+                nodes,
+
+                TokenView(),
+
+                args.logs
+            )
         )
 
         return
 
+    # ======================================
+    # DASHBOARD TUONG TAC
+    # ======================================
+
     try:
 
-        # An con tro
-        sys.stdout.write("\033[?25l")
-        sys.stdout.flush()
+        DashboardUI(
 
-        # Lay kich thuoc Terminal
-        KICH_THUOC_CU = lay_kich_thuoc_terminal()
+            interval=args.interval,
 
-        CHIEU_RONG = KICH_THUOC_CU[0]
-
-        CHIEU_CAO = KICH_THUOC_CU[1]
-
-        # Ve Dashboard lan dau
-        cac_dong = tao_dashboard()
-
-        ve_toan_bo(cac_dong)
-
-        NOI_DUNG_CU = cac_dong[:]
-
-        # Vong lap cap nhat Dashboard
-        while True:
-
-            time.sleep(
-                THOI_GIAN_CAP_NHAT
-            )
-
-            kich_thuoc_moi = lay_kich_thuoc_terminal()
-
-            # Khi Terminal thay doi kich thuoc
-            if kich_thuoc_moi != KICH_THUOC_CU:
-
-                KICH_THUOC_CU = kich_thuoc_moi
-
-                CHIEU_RONG = kich_thuoc_moi[0]
-
-                CHIEU_CAO = kich_thuoc_moi[1]
-
-                cac_dong_moi = tao_dashboard()
-
-                ve_toan_bo(
-                    cac_dong_moi
-                )
-
-                NOI_DUNG_CU = cac_dong_moi[:]
-
-            else:
-
-                cac_dong_moi = tao_dashboard()
-
-                if cac_dong_moi != NOI_DUNG_CU:
-
-                    cap_nhat_dong(
-                        cac_dong_moi
-                    )
+            log_count=args.logs
+        ).run()
 
     except KeyboardInterrupt:
 
         pass
 
-    finally:
+    print("Da dung Dashboard.")
 
-        # Khoi phuc con tro khi thoat
-        sys.stdout.write("\033[?25h")
-        sys.stdout.write("\033[0m\n")
-        sys.stdout.flush()
-
-        print("Da dung Dashboard.")
-
-
-# ==================================================
-# CHAY CHUONG TRINH
-# ==================================================
 
 if __name__ == "__main__":
 
