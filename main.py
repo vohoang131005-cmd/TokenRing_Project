@@ -274,6 +274,9 @@ class Node:
                 self.send_token()
                 return
 
+            if incoming_discarded and not self.is_holding_token:
+                return
+
             # Neu next_node dang tro vao chinh minh (do bypass truoc do), tu dong khoi phuc next_node
             if TOTAL_NODES > 1 and self.next_node == self.node_id:
                 self.next_node = (self.node_id + 1) % TOTAL_NODES
@@ -311,10 +314,9 @@ class Node:
 
                     if data.strip().upper() == "TREO":
                         self.is_frozen = True
-                        self.close_server()
                         logger.log(self.node_id, "GIA LAP MAY BI TREO CUNG!", "ERROR")
                         self.ui.update_status("MAY DANG BI TREO CUNG...", False)
-                        while True:
+                        while self.is_frozen:
                             time.sleep(1)
 
                     elif data.strip().upper() == "LEAVE":
@@ -364,6 +366,7 @@ class Node:
             self.watchdog.stop_timer()
             self.is_holding_token = False
             self.token["status"] = "FREE"
+            self.token_lost_detector.update_last_seen()
             if self.is_frozen:
                 self.ui.update_status("MAY DANG BI TREO CUNG (Da ep nha Token)", False)
             else:
