@@ -1,0 +1,11 @@
+[
+    {
+        "event_id": "6e2596e3f3484e80a6829da28841cebb",
+        "node_id": 0,
+        "candidate": "A",
+        "time": "2026-12-02T16:52:55.563587+00:00",
+        "epoch": 27,
+        "token_uuid": "74066f62789f42aba827249cc7475963",
+        "token_seq": 270
+    }
+]
