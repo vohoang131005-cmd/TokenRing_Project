@@ -191,8 +191,8 @@ Không cần sửa `HOSTS` thủ công trong `config.py` để chuyển chế đ
 | `TOTAL_NODES` | 6 |
 | `PORTS` | 5001–5006, tương ứng Node 0–5 |
 | `TOKEN_SPEED` | 1 giây |
-| `TOKEN_HOLD_TIMEOUT` | 30 giây |
-| `TOKEN_LOST_TIMEOUT` | 30 giây |
+| `TOKEN_HOLD_TIMEOUT` | 15 giây |
+| `TOKEN_LOST_TIMEOUT` | 15 giây |
 | `SOCKET_TIMEOUT` | 3 giây |
 | `HEARTBEAT_INTERVAL` | 1 giây |
 | `HEARTBEAT_TIMEOUT` | 5 giây |
@@ -247,7 +247,7 @@ Các máy còn lại dùng đúng ID:
 | Máy 5 | `python main.py 4` |
 | Máy 6 | `python main.py 5` |
 
-Không chạy cả 6 lệnh trên từng laptop. Không khởi động hai tiến trình cùng Node ID trong cùng hệ thống. Không bắt buộc mở Node 0 trước hoặc mở đủ 6 Node trong 5 giây. Sau khởi động, chờ thành viên ổn định và cơ chế khởi tạo/phục hồi Token hoàn thành; có thể mất khoảng 30 giây hoặc lâu hơn.
+Không chạy cả 6 lệnh trên từng laptop. Không khởi động hai tiến trình cùng Node ID trong cùng hệ thống. Không bắt buộc mở Node 0 trước hoặc mở đủ 6 Node trong 5 giây. Sau khởi động, chờ thành viên ổn định và cơ chế khởi tạo/phục hồi Token hoàn thành; có thể mất khoảng 15 giây hoặc lâu hơn.
 
 Nếu cần gắn nhãn Metrics theo đợt thử, đặt cùng `TOKEN_RING_TEST_ID` trên cả 6 máy **trước khi khởi động Node**, chẳng hạn:
 
@@ -481,7 +481,7 @@ Tại Node 2 và Node 5 nhập `GAME`. Quan sát log kết quả xúc xắc và 
 1. Khi đủ 6 Node ổn định, ghi lại Epoch và UUID (Dashboard, TECH INFO hoặc `epoch.json`).
 2. Tại Node 3 nhập `TREO`. Lệnh chỉ gây treo khi Node 3 nhận Token.
 3. Quan sát log `GIA LAP MAY BI TREO CUNG!`, trạng thái `MAY DANG BI TREO...`; Dashboard báo Node 3 không phản hồi.
-4. Chờ cơ chế phát hiện mất Token và phục hồi. Ngưỡng mất Token là 30 giây, thời gian thực tế có thể dài hơn do Heartbeat, ổn định thành viên và phối hợp phục hồi.
+4. Chờ cơ chế phát hiện mất Token và phục hồi. Ngưỡng mất Token là 15 giây, thời gian thực tế có thể dài hơn do Heartbeat, ổn định thành viên và phối hợp phục hồi.
 5. Quan sát log `KHOI TAO / PHUC HOI TOKEN`, Epoch tăng, UUID mới và vòng `0 → 1 → 2 → 4 → 5 → 0`.
 6. Tại Node 4 nhập `GAME` để xác nhận Token mới hoạt động.
 
