@@ -323,7 +323,7 @@ Có thể chỉ mở Node 0, 1, 2 trước (`0..2` thay cho `0..5`), rồi mở 
 | `PRINT VOTE` | Xuất PDF lịch sử Vote riêng và kết quả tổng hợp tại thời điểm in. |
 | `GAME` | Tung xúc xắc, hiển thị kết quả từ 1 đến 6. |
 | `BLOCK giao dich 100 dong` | Tạo sự kiện Blockchain. |
-| `TREO` | Mô phỏng tác vụ bị kẹt khi giữ Token. Node vẫn online; watchdog hủy tác vụ khi hết lượt rồi chuyển Token. |
+| `TREO` | Treo khi đang giữ Token. Watchdog nhường Token sau khi hết lượt. Node tiếp tục báo BI TREO và từ chối lệnh cho đến khi khởi động lại. |
 | `TREO_CUNG` | Mô phỏng Node mất khả năng hoạt động khi nó nhận Token. |
 | `Ctrl+C` | Dừng tiến trình trong Terminal. |
 
@@ -506,7 +506,9 @@ Sau giai đoạn 4, kiểm tra Node 4 ghi log phục hồi Token mới, Node 4 g
 
 ### 8.10. Watchdog
 
-Để thử với tác vụ bị treo, chờ đủ 6 Node rồi nhập `TREO` tại Node 3. Theo dõi từ lúc Node 3 xử lý lệnh. Node 3 vẫn trả lời heartbeat. Khi hết 15 giây tính từ đầu lượt giữ Token, log hiển thị `WATCHDOG: Huy tac vu TREO, nhuong Token.`. Sau khoảng chờ bàn giao thông thường, Token đi từ Node 3 đến Node 4. Kiểm tra Epoch/UUID giữ nguyên và Node 3 nhận lại Token ở vòng sau. Các yêu cầu xếp sau `TREO` được giữ trong Queue.
+Khi đủ 6 Node, nhập `TREO` tại Node 3. Khi lệnh được lấy khỏi Queue, Dashboard ghi `BI TREO`; mũi tên `← TOKEN` vẫn ở dòng 3 trong lúc Node 3 còn giữ Token. Watchdog hết hạn sau 15 giây tính từ đầu lượt. Kiểm tra bàn giao 3 → 4, Epoch/UUID giữ nguyên. Vòng tiếp theo Node 2 bỏ qua Node 3 và gửi thẳng tới Node 4. Node 3 chỉ trả lời truy vấn giám sát và heartbeat để báo trạng thái, cùng ACK trùng của lượt cũ khi cần. Nó không xử lý yêu cầu ứng dụng, không nhận Token mới và tiếp tục treo cho đến khi đóng tiến trình rồi chạy lại. Các lệnh chưa xử lý trong Queue nằm trong bộ nhớ và mất khi khởi động lại.
+
+Mũi tên bên phải dòng Node chỉ hiện khi Dashboard quan sát được chủ sở hữu Token hợp lệ. Trong lúc chờ xác nhận bàn giao, mũi tên có thể tạm biến mất.
 
 Để thử với hàng đợi dài:
 

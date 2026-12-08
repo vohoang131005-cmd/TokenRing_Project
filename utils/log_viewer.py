@@ -135,6 +135,7 @@ class TokenView:
 
     def __init__(self):
 
+        self.current_holder = None
         self.epoch = 0
 
         self.token_uuid = None
@@ -147,6 +148,8 @@ class TokenView:
 
 
     def update(self, nodes):
+
+        self.current_holder = None
 
         online = get_online_nodes(nodes)
 
@@ -403,6 +406,8 @@ class TokenView:
 
         if kind == "HELD":
 
+            self.current_holder = owner
+
             return (
 
                 f"TOKEN QUAN SAT: NODE {owner}"
@@ -472,6 +477,9 @@ def node_status(response):
     state = snapshot.get("state")
 
     phase = snapshot.get("phase")
+
+    if snapshot.get("stalled"):
+        return "BI TREO"
 
     if state != "ONLINE":
 
@@ -757,8 +765,8 @@ def build_dashboard(
             # Danh dau Snapshot cu
             if (
 
-                snapshot.get("phase")
-                in ("HELD", "BUSY", "SENDING")
+                not snapshot.get("stalled")
+                and snapshot.get("phase") in ("HELD", "BUSY", "SENDING")
 
                 and (
 
@@ -797,6 +805,11 @@ def build_dashboard(
 
                 f"{snapshot.get('queue_size', 0)}"
             )
+
+        if i == token_view.current_holder:
+            marker = "← TOKEN"
+            available = width - 5 - len(marker)
+            text = truncate(text, available).ljust(available) + " " + marker
 
         lines.append(
             table_row(text, width)

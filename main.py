@@ -89,6 +89,7 @@ class Node:
         self.data_queue = queue.Queue()
 
         self.is_frozen = False
+        self.stalled_token_key = None
 
         # Quan ly luong
         self._monitor_stop = threading.Event()
@@ -297,7 +298,9 @@ class Node:
 
         lamport, vector = self._clocks()
 
-        if self.is_frozen:
+        if self.is_frozen or (
+            self.stalled_token_key is not None and data["phase"] not in ("HELD", "BUSY")
+        ):
             state = "FROZEN"
 
         elif self._online():
@@ -310,6 +313,7 @@ class Node:
             node_id=self.node_id,
             session_id=self.session_id,
             state=state,
+            stalled=self.stalled_token_key is not None,
             lamport_clock=lamport,
             vector_clock=vector,
             token_uuid=data["uuid"],
@@ -587,6 +591,12 @@ class Node:
                 )
             }
 
+        if self.stalled_token_key is not None:
+            # A lost ACK for the original transfer may still be retried.
+            if packet_type == "TOKEN" and self.control.key(packet) == self.stalled_token_key:
+                return self.control.receive(packet)
+            return {"type": "ERROR", "message": "NODE_FROZEN"}
+
         # ======================================
         # DATA REPLICATION
         # ======================================
@@ -660,7 +670,7 @@ class Node:
 
     def recover_token(self):
 
-        if not self._online():
+        if not self._online() or self.stalled_token_key is not None:
             return
 
         lamport, vector = self._clocks()
@@ -765,7 +775,10 @@ class Node:
         if state["phase"] != "HELD":
             return
 
-        peers = self.heartbeat.active_nodes()
+        peers = {
+            i: peer for i, peer in self.heartbeat.active_nodes().items()
+            if not peer["snapshot"].get("stalled")
+        }
 
         self._known_down.intersection_update(
             set(range(TOTAL_NODES)) - set(peers)
@@ -837,6 +850,10 @@ class Node:
     # ==========================================
 
     def handle_user_input(self, msg):
+
+        if self.stalled_token_key is not None:
+            self.log("NODE BI TREO: Tu choi lenh, can khoi dong lai.", "WARNING")
+            return
 
         if not self._online():
             return
@@ -1068,6 +1085,12 @@ class Node:
 
             return
 
+        if self.stalled_token_key is not None:
+            # The watchdog has released the critical section. Only handoff is allowed.
+            self.send_token()
+            self._monitor_stop.wait(TOKEN_SPEED)
+            return
+
         token = state["token"]
 
         token_key = self.control.key(token)
@@ -1134,12 +1157,13 @@ class Node:
                     return
 
                 if data.upper() == "TREO":
-                    self.log("TREO: Tac vu dung, Node van gui heartbeat.", "WARNING")
+                    self.stalled_token_key = token_key
+                    self.log("NODE BI TREO: Doi watchdog nhuong Token.", "WARNING")
                     try:
                         while not self.watchdog.expired():
                             if self._monitor_stop.wait(0.1):
                                 return
-                        self.log("WATCHDOG: Huy tac vu TREO, nhuong Token.", "WARNING")
+                        self.log("WATCHDOG: Nhuong Token; Node van bi treo.", "WARNING")
                     finally:
                         self.control.leave_critical()
                     return
@@ -1247,7 +1271,7 @@ class Node:
     def _update_display(self):
 
         # Node bi treo
-        if self.is_frozen:
+        if self.is_frozen or self.stalled_token_key is not None:
 
             if self.ui is not None:
 
