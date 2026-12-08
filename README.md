@@ -69,7 +69,7 @@ Dashboard là công cụ giám sát độc lập, không giữ Token và không 
 | Leader Election | Chọn ứng viên phục hồi theo ID nhỏ nhất trong tập thành viên quan sát được, phối hợp chuẩn bị Epoch mới. |
 | Token Duplicate | Kiểm tra Epoch, UUID, Sequence, Node đích và Session; ACK lại gói trùng mà không cấp quyền xử lý lần nữa. |
 | Node Join | Phát hiện Node khởi động lại, đồng bộ Epoch và dữ liệu bị thiếu. |
-| Watchdog | Kiểm tra giới hạn thời gian giữ Token giữa các thao tác. |
+| Watchdog | Giới hạn lượt giữ Token giữa các thao tác và kết thúc tác vụ mô phỏng TREO khi hết lượt. |
 | Queue | Lưu yêu cầu nhập từ người dùng và xử lý theo hàng đợi khi có Token. |
 | Lamport / Vector Clock | Theo dõi thứ tự logic và thông tin nhân quả của các sự kiện được cập nhật. |
 | Data Sync / Replication | Lưu sự kiện cục bộ, hợp nhất theo Event ID, đồng bộ dữ liệu giữa các Node. |
@@ -323,7 +323,8 @@ Có thể chỉ mở Node 0, 1, 2 trước (`0..2` thay cho `0..5`), rồi mở 
 | `PRINT VOTE` | Xuất PDF lịch sử Vote riêng và kết quả tổng hợp tại thời điểm in. |
 | `GAME` | Tung xúc xắc, hiển thị kết quả từ 1 đến 6. |
 | `BLOCK giao dich 100 dong` | Tạo sự kiện Blockchain. |
-| `TREO` | Mô phỏng Node mất khả năng hoạt động khi nó nhận Token. |
+| `TREO` | Mô phỏng tác vụ bị kẹt khi giữ Token. Node vẫn online; watchdog hủy tác vụ khi hết lượt rồi chuyển Token. |
+| `TREO_CUNG` | Mô phỏng Node mất khả năng hoạt động khi nó nhận Token. |
 | `Ctrl+C` | Dừng tiến trình trong Terminal. |
 
 Nhập mỗi lệnh rồi nhấn Enter. Yêu cầu được đưa vào Queue, chỉ được xử lý khi Node có Token hợp lệ. `VOTE C`, `BLOCK` không có nội dung và cú pháp PRINT không hợp lệ phải được cảnh báo. Dữ liệu nhập thông thường được lưu như FILE; không cần thêm tiền tố `FILE`.
@@ -479,7 +480,7 @@ Tại Node 2 và Node 5 nhập `GAME`. Quan sát log kết quả xúc xắc và 
 ### 8.8. Token Lost do Node bị treo
 
 1. Khi đủ 6 Node ổn định, ghi lại Epoch và UUID (Dashboard, TECH INFO hoặc `epoch.json`).
-2. Tại Node 3 nhập `TREO`. Lệnh chỉ gây treo khi Node 3 nhận Token.
+2. Tại Node 3 nhập `TREO_CUNG`. Lệnh chỉ gây treo khi Node 3 nhận Token.
 3. Quan sát log `GIA LAP MAY BI TREO CUNG!`, trạng thái `MAY DANG BI TREO...`; Dashboard báo Node 3 không phản hồi.
 4. Chờ cơ chế phát hiện mất Token và phục hồi. Ngưỡng mất Token là 15 giây, thời gian thực tế có thể dài hơn do Heartbeat, ổn định thành viên và phối hợp phục hồi.
 5. Quan sát log `KHOI TAO / PHUC HOI TOKEN`, Epoch tăng, UUID mới và vòng `0 → 1 → 2 → 4 → 5 → 0`.
@@ -493,8 +494,8 @@ Tại Node 2 và Node 5 nhập `GAME`. Quan sát log kết quả xúc xắc và 
 |---|---|---|---|
 | 1 | Bật đủ 6 Node | 0 → 1 → 2 → 3 → 4 → 5 → 0 | Node 0 |
 | 2 | Đóng Node 1 và Node 2 | 0 → 3 → 4 → 5 → 0 | Node 0 |
-| 3 | Nhập `TREO` tại Node 3 | 0 → 4 → 5 → 0 | Node 0 |
-| 4 | Nhập `TREO` tại Node 0 | 4 → 5 → 4 | Node 4 |
+| 3 | Nhập `TREO_CUNG` tại Node 3 | 0 → 4 → 5 → 0 | Node 0 |
+| 4 | Nhập `TREO_CUNG` tại Node 0 | 4 → 5 → 4 | Node 4 |
 | 5 | Đóng các tiến trình treo, mở lại Node 0, 1, 2, 3 | 0 → 1 → 2 → 3 → 4 → 5 → 0 | Node 0 nếu cần phục hồi mới |
 
 Chỉ chuyển sang giai đoạn tiếp theo khi vòng đã ổn định. Sau giai đoạn 3, Node 0 nhập `LAN01 file sau su co`, Node 4 nhập `VOTE A`, Node 5 nhập `BLOCK LAN01 recovery`. Mở các file dữ liệu tương ứng trên ba máy còn sống.
@@ -505,11 +506,15 @@ Sau giai đoạn 4, kiểm tra Node 4 ghi log phục hồi Token mới, Node 4 g
 
 ### 8.10. Watchdog
 
+Để thử với tác vụ bị treo, chờ đủ 6 Node rồi nhập `TREO` tại Node 3. Theo dõi từ lúc Node 3 xử lý lệnh. Node 3 vẫn trả lời heartbeat. Khi hết 15 giây tính từ đầu lượt giữ Token, log hiển thị `WATCHDOG: Huy tac vu TREO, nhuong Token.`. Sau khoảng chờ bàn giao thông thường, Token đi từ Node 3 đến Node 4. Kiểm tra Epoch/UUID giữ nguyên và Node 3 nhận lại Token ở vòng sau. Các yêu cầu xếp sau `TREO` được giữ trong Queue.
+
+Để thử với hàng đợi dài:
+
 1. Khi đủ 6 Node, đưa nhanh khoảng 20 yêu cầu `GAME` vào Queue của Node 1 và nhập `GAME` tại Node 2.
 2. Quan sát Node 1 xử lý liên tiếp; khi hết thời hạn giữ Token, log `WATCHDOG: Het luot giu Token` phải xuất hiện nếu vẫn còn công việc chờ.
 3. Token chuyển đi; Node 2 có thể thực hiện GAME; Node 1 tiếp tục phần Queue còn lại ở lượt sau.
 
-**PASS:** Không giữ Token vô hạn để xử lý hết hàng đợi. Watchdog không cưỡng chế ngắt thao tác đang chạy và không cứu được tiến trình đã treo; trường hợp `TREO` do cơ chế Token Lost/Leader Election xử lý.
+**PASS:** Không giữ Token vô hạn để xử lý hết hàng đợi. Watchdog không cưỡng chế ngắt thao tác đang chạy và không cứu được tiến trình đã treo; trường hợp `TREO_CUNG` do cơ chế Token Lost/Leader Election xử lý.
 
 ### 8.11. Token Duplicate, Clock và Dashboard
 
@@ -676,7 +681,7 @@ Các thư mục `shared_data/`, `output/` ở gốc dự án và SQLite của ph
 1. Ngừng nhập yêu cầu mới, chờ các Queue về 0 và các thao tác đang xử lý hoàn tất.
 2. Chờ dữ liệu đồng bộ, lưu ảnh minh chứng, log và Metrics cần thiết.
 3. Dừng Dashboard bằng Q hoặc Ctrl+C.
-4. Dừng từng Node bằng Ctrl+C; với Node mô phỏng TREO, đóng tiến trình tương ứng nếu không thể thoát bình thường.
+4. Dừng từng Node bằng Ctrl+C; với Node mô phỏng TREO_CUNG, đóng tiến trình tương ứng nếu không thể thoát bình thường.
 5. Kiểm tra không còn Node chạy nền. Không xóa dữ liệu cần dùng cho lần JOIN/kiểm thử tiếp theo.
 6. Sau khi không cần LAN nữa, có thể xóa quy tắc Firewall đã tạo, ví dụ trên laptop Node 0 (PowerShell Administrator):
 
@@ -745,7 +750,7 @@ Không cần force push. Các thành viên thống nhất cùng commit trước 
 
 - TCP và ACK giúp xác nhận bàn giao nhưng không bảo đảm Token không mất khi tiến trình hoặc kết nối bị lỗi. Timeout có thể nghi ngờ nhầm Node khi mạng chậm.
 - Leader Election hiện sử dụng tập thành viên quan sát được, không có quorum cố định. Khi phân hoạch mạng, nhiều nhóm có thể phục hồi Token riêng. Không cam kết Mutual Exclusion tuyệt đối trong mọi trường hợp, cũng không cam kết tự hội tụ với mọi xung đột Epoch/UUID.
-- Watchdog kiểm tra giữa các thao tác, không cưỡng chế ngắt thao tác đang chạy. `TREO` mô phỏng tiến trình Node ngừng phục vụ; chưa thay thế kiểm thử mất điện hoặc mất Wi-Fi trên laptop thật.
+- Watchdog kiểm tra giữa các thao tác; riêng tác vụ mô phỏng `TREO` chủ động chờ watchdog hết hạn. Cơ chế này không cưỡng chế ngắt một thao tác bất kỳ đang chạy. `TREO_CUNG` mô phỏng tiến trình Node ngừng phục vụ; chưa thay thế kiểm thử mất điện hoặc mất Wi-Fi trên laptop thật.
 - Data Replication hướng đến đồng bộ cuối cùng. Nếu Node hỏng trước khi dữ liệu được sao chép, sự kiện có thể bị mất. Data Views là bản trích xuất cục bộ, có độ trễ và không được coi là dữ liệu gốc.
 - Blockchain minh họa liên kết Hash, không có giao thức đồng thuận blockchain riêng hoặc bảo đảm bất biến trước đối tượng có quyền sửa kho dữ liệu.
 - Dashboard phản ánh snapshot gần nhất, không phải trạng thái toàn cục nguyên tử. Không dùng giao diện để kết luận tuyệt đối về Token duy nhất hay quan hệ nhân quả.

@@ -1113,7 +1113,7 @@ class Node:
                 # GIA LAP NODE BI TREO CUNG
                 # ==============================
 
-                if data.upper() == "TREO":
+                if data.upper() == "TREO_CUNG":
 
                     self.is_frozen = True
 
@@ -1131,6 +1131,17 @@ class Node:
 
                     self._monitor_stop.set()
 
+                    return
+
+                if data.upper() == "TREO":
+                    self.log("TREO: Tac vu dung, Node van gui heartbeat.", "WARNING")
+                    try:
+                        while not self.watchdog.expired():
+                            if self._monitor_stop.wait(0.1):
+                                return
+                        self.log("WATCHDOG: Huy tac vu TREO, nhuong Token.", "WARNING")
+                    finally:
+                        self.control.leave_critical()
                     return
 
                 # ==============================
